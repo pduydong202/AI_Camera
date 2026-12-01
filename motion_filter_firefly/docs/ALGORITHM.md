@@ -35,6 +35,14 @@ MOG2 nhận ảnh xám. YAML khai báo history, variance threshold và learning 
 
 Tính connected components đúng một lần, mặc định liên thông 8 hướng. L2, L3 và quyết định cuối dùng chung nhãn thành phần này.
 
+### Thử nghiệm lọc thay đổi ánh sáng
+
+`l1_illumination_mode` mặc định là `0` (tắt). Chế độ `1` ghi số khung có bằng chứng đổi sáng, số pixel L1 lớn nhất được giải thích và số khung dự kiến xuống dưới ngưỡng chuyển động trong mỗi khoảng log `[ILLUMINATION]`. Việc ghi clip vẫn dùng quyết định gốc. Chế độ `2` trừ mặt nạ đổi sáng khỏi phần `VALID` do L2/L3 chấp nhận và chỉ dành cho thử nghiệm có đối chiếu. Hai chế độ giữ nguyên mặt nạ đầu vào và lịch sử của L2/L3.
+
+Phép đo dùng ảnh xám thu nhỏ tối đa 256×144. Nền tham chiếu cập nhật chậm tại các pixel do L1 gốc xác định là nền. Nhánh diện rộng lấy trung vị độ lệch sáng của từng ô và kiểm tra sai lệch, biên còn lại sau khi bù sáng.
+
+Ở các ô chưa khớp mô hình diện rộng và có foreground, nhánh cục bộ ước lượng mức đổi sáng tương đối với nền. Điểm ảnh cần có ít nhất ba phần tư lân cận cùng khớp với nền sau bù sáng. Thuật toán bảo vệ vùng cháy sáng hoặc đen bệt, các biên thay đổi và phần trong đường viền kín của chúng. Mức đen và trắng của Y plane lấy từ caps NV12 của nguồn, còn ảnh xám đầu vào offline mặc định dùng đủ dải 8 bit. Bằng chứng cục bộ chỉ được trừ khi giải thích quá nửa phần còn lại của thành phần `VALID`. Nếu việc trừ này sẽ làm cả khung tụt dưới ngưỡng mở sự kiện, bằng chứng cục bộ phải giải thích ít nhất ba phần tư `VALID` của khung sau bước diện rộng. Các điều kiện dùng tỉ lệ theo dữ liệu ảnh cho mọi camera.
+
 ## L2: bằng chứng hoạt động lặp
 
 L2 gom mật độ foreground vào lưới, kích thước ô đi theo TAWL W. Theo dõi occupancy và re-entry trong cửa sổ hữu hạn; re-entry là tăng sau một lần giảm, trạng thái chờ cũng hết hạn theo cùng history. History mặc định đi theo MOG2 (500 frame); có thể khai báo độc lập bằng `l2_history_frames` >0.

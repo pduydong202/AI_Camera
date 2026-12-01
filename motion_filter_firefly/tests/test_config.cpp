@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
         reject(replace(text, "l1_learning_rate", "1.1"));
         reject(replace(text, "l1_opencl_enabled", "2"));
         reject(replace(text, "l1_open_kernel_size", "2"));
+        reject(replace(text, "l1_illumination_mode", "3"));
         reject(replace(text, "l2_history_frames", "-1"));
         reject(replace(text, "l2_repeat_neighborhood_size", "0"));
         reject(replace(text, "l3_location_neighborhood_size", "4"));

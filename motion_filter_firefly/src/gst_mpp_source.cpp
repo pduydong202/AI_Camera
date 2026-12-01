@@ -491,6 +491,21 @@ bool GstMppSource::pullGrayFrame(GrayFrame& out) {
             }
             cachedWidth_ = static_cast<int>(GST_VIDEO_INFO_WIDTH(info));
             cachedHeight_ = static_cast<int>(GST_VIDEO_INFO_HEIGHT(info));
+            GstVideoColorRange range = info->colorimetry.range;
+            const char* colorimetry = gst_structure_get_string(
+                gst_caps_get_structure(caps, 0), "colorimetry");
+            GstVideoColorimetry declared{};
+            if (colorimetry && gst_video_colorimetry_from_string(&declared, colorimetry) &&
+                declared.range != GST_VIDEO_COLOR_RANGE_UNKNOWN) {
+                range = declared.range;
+            }
+            if (range != GST_VIDEO_COLOR_RANGE_UNKNOWN) {
+                int offsets[GST_VIDEO_MAX_COMPONENTS]{};
+                int scales[GST_VIDEO_MAX_COMPONENTS]{};
+                gst_video_color_range_offsets(range, info->finfo, offsets, scales);
+                // RGA resizes NV12 to NV12, so the Y plane keeps this sample range.
+                cachedLumaRange_ = cv::Range(offsets[0], offsets[0] + scales[0] + 1);
+            }
             const int fpsN = GST_VIDEO_INFO_FPS_N(info);
             const int fpsD = GST_VIDEO_INFO_FPS_D(info);
             cachedFps_ = (fpsN > 0 && fpsD > 0)
@@ -667,6 +682,7 @@ bool GstMppSource::pullGrayFrame(GrayFrame& out) {
         // call on this source, which is after the motion core finishes this frame.
         out.image = cv::Mat(cachedAnalysisSize_.height, cachedAnalysisSize_.width, CV_8UC1,
                             rgaOutputBuffer_.data(), static_cast<std::size_t>(rgaOutputStride_));
+        out.lumaRange = cachedLumaRange_;
         out.durationNs = durationNs;
         out.ptsNs = ptsNs;
         out.sourceWidth = cachedWidth_;

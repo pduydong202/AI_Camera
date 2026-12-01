@@ -35,6 +35,7 @@ struct FrameTiming {
 
 struct GrayFrame {
     cv::Mat image;
+    cv::Range lumaRange{0, 256}; // The white level is end - 1.
     std::int64_t ptsNs = 0;
     std::int64_t durationNs = 0;
     int sourceWidth = 0;
@@ -154,6 +155,7 @@ class GstMppSource {
     double cachedFps_ = 0.0;
     int cachedWidth_ = 0;
     int cachedHeight_ = 0;
+    cv::Range cachedLumaRange_{0, 256};
     cv::Size cachedAnalysisSize_;
 
     // Firefly RGA output. RGA writes NV12 into this owned buffer; GrayFrame
