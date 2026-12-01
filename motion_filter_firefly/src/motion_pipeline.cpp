@@ -12,119 +12,10 @@
 
 namespace {
 constexpr double NS_PER_SEC = 1e9;
-
-// At the bounded illumination resolution, a small window follows smooth
-// changes in photometry without fitting an abrupt object contour.
-constexpr int illuminationNeighborhood = 5;
-constexpr unsigned char broadIllumination = 255;
-constexpr unsigned char localIllumination = 128;
-
-bool hasLightingConsensus(int explained, int total) {
-    return explained * 4LL >= total * 3LL;
 }
 
-struct IlluminationCoverage {
-    int broad = 0;
-    int local = 0;
-
-    bool explainsLocalChange(int componentPixels) const {
-        // A few smooth pixels inside an object cannot establish that the
-        // remaining component is predominantly a change in lighting.
-        return local > (componentPixels - broad) / 2;
-    }
-};
-
-void addLocalIllumination(const cv::Mat& delta, const cv::Mat& current, const cv::Mat& reference,
-                          const cv::Mat& foreground, const cv::Mat& broadFit,
-                          cv::Range lumaRange, int minimumShift, int fitTolerance, int textureTolerance,
-                          cv::Mat& explained) {
-    cv::Mat outsideBroad, detailCandidates;
-    cv::bitwise_not(broadFit, outsideBroad);
-    cv::bitwise_and(outsideBroad, foreground, detailCandidates);
-    if (cv::countNonZero(detailCandidates) == 0)
-        return;
-
-    const cv::Size window(illuminationNeighborhood, illuminationNeighborhood);
-    // A gain field preserves the texture of a surface under a moving shadow.
-    // Cap the denominator near black, where a relative change is poorly measured.
-    const int black = lumaRange.start;
-    const int white = lumaRange.end - 1;
-    const int lumaFloor = std::max(1, lumaRange.size() / 16);
-    cv::Mat gain(delta.size(), CV_32F);
-    for (int y = 0; y < delta.rows; ++y) {
-        const auto* value = delta.ptr<short>(y);
-        const auto* background = reference.ptr<unsigned char>(y);
-        auto* relative = gain.ptr<float>(y);
-        for (int x = 0; x < delta.cols; ++x) {
-            relative[x] = static_cast<float>(value[x]) /
-                          std::max(lumaFloor, background[x] - black);
-        }
-    }
-    cv::GaussianBlur(gain, gain, cv::Size(3, 3), 0);
-    cv::Mat shift(delta.size(), CV_16S), detail;
-    for (int y = 0; y < delta.rows; ++y) {
-        const auto* relative = gain.ptr<float>(y);
-        const auto* background = reference.ptr<unsigned char>(y);
-        auto* expected = shift.ptr<short>(y);
-        for (int x = 0; x < delta.cols; ++x)
-            expected[x] = cvRound(relative[x] *
-                                  std::max(lumaFloor, background[x] - black));
-    }
-    cv::subtract(delta, shift, detail);
-
-    cv::Mat fit = cv::Mat::zeros(delta.size(), CV_8U);
-    cv::Mat structure = cv::Mat::zeros(delta.size(), CV_8U);
-    for (int y = 0; y < delta.rows; ++y) {
-        const auto* residual = detail.ptr<short>(y);
-        const auto* above = detail.ptr<short>(std::max(0, y - 1));
-        const auto* gray = current.ptr<unsigned char>(y);
-        const auto* background = reference.ptr<unsigned char>(y);
-        auto* fits = fit.ptr<unsigned char>(y);
-        auto* edge = structure.ptr<unsigned char>(y);
-        for (int x = 0; x < delta.cols; ++x) {
-            const int gradientChange =
-                std::abs(residual[x] - residual[std::max(0, x - 1)]) +
-                std::abs(residual[x] - above[x]);
-            const bool clipped = gray[x] <= black || gray[x] >= white ||
-                                 background[x] <= black || background[x] >= white;
-            if (clipped || std::abs(residual[x]) > fitTolerance ||
-                gradientChange >= textureTolerance) {
-                edge[x] = 255;
-            } else {
-                fits[x] = 1;
-            }
-        }
-    }
-
-    // Require corroboration in surrounding pixels. Preserve the neighborhood
-    // of structure changes so removing a smooth interior cannot erase an edge.
-    cv::Mat support;
-    cv::boxFilter(fit, support, CV_16U, window, cv::Point(-1, -1), false);
-    cv::dilate(structure, structure, cv::Mat());
-    // A newly closed contour can be an opaque object with a uniform interior.
-    // Protect its interior as well as its outline in the local fallback.
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(structure, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-    cv::drawContours(structure, contours, -1, cv::Scalar(255), cv::FILLED);
-    for (int y = 0; y < delta.rows; ++y) {
-        const auto* candidate = detailCandidates.ptr<unsigned char>(y);
-        const auto* model = shift.ptr<short>(y);
-        const auto* change = structure.ptr<unsigned char>(y);
-        const auto* count = support.ptr<unsigned short>(y);
-        auto* dst = explained.ptr<unsigned char>(y);
-        for (int x = 0; x < delta.cols; ++x) {
-            if (candidate[x] && std::abs(model[x]) >= minimumShift && !change[x] &&
-                hasLightingConsensus(count[x], window.area())) {
-                dst[x] = localIllumination;
-            }
-        }
-    }
-}
-}
-
-MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Size& analysisSize,
-                               cv::Range lumaRange)
-    : cfg_(cfg), size_(analysisSize), illuminationLumaRange_(lumaRange) {
+MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Size& analysisSize)
+    : cfg_(cfg), size_(analysisSize) {
     analysisFps_ = std::min(sourceFps, cfg_.analysisTargetFps);
     if (!(analysisFps_ > 0.0)) {
         analysisFps_ = cfg_.analysisTargetFps;
@@ -175,94 +66,6 @@ MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Si
     temporalAge_ = cv::Mat::zeros(size_, CV_16U);
     pixelNeighborhood_ =
         cv::Mat::ones(cfg_.l3LocationNeighborhoodSize, cfg_.l3LocationNeighborhoodSize, CV_8U);
-}
-
-int MotionPipeline::explainIllumination(const cv::Mat& gray, const cv::Mat& foreground,
-                                       cv::Mat& explained) {
-    constexpr int tileWidth = 32;
-    constexpr int tileHeight = 24;
-    constexpr int minimumShift = 3;
-    constexpr int fitTolerance = 5;
-    constexpr int textureTolerance = 12;
-    constexpr double backgroundAlpha = 0.025;
-
-    // Bound the work independently of the analysis size. Keep the aspect ratio.
-    const double scale = std::min({1.0, 256.0 / gray.cols, 144.0 / gray.rows});
-    const cv::Size smallSize(std::max(1, cvRound(gray.cols * scale)),
-                             std::max(1, cvRound(gray.rows * scale)));
-    cv::Mat smallGray;
-    cv::resize(gray, smallGray, smallSize, 0, 0, cv::INTER_AREA);
-    if (illuminationBackground_.empty()) {
-        smallGray.convertTo(illuminationBackground_, CV_32F);
-        return 0;
-    }
-    // Learn the reference only on background identified by the original L1.
-    // Observe and filter modes therefore see exactly the same reference.
-    cv::Mat smallForeground, stable;
-    cv::resize(foreground, smallForeground, smallSize, 0, 0, cv::INTER_AREA);
-    cv::compare(smallForeground, 0, stable, cv::CMP_EQ);
-    if (cv::countNonZero(smallForeground) == 0) {
-        cv::accumulateWeighted(smallGray, illuminationBackground_, backgroundAlpha);
-        return 0;
-    }
-
-    cv::Mat reference, delta;
-    illuminationBackground_.convertTo(reference, CV_8U);
-    cv::subtract(smallGray, reference, delta, cv::noArray(), CV_16S);
-    cv::Mat residual = delta.clone();
-    cv::Mat eligible = cv::Mat::zeros(smallSize, CV_8U);
-    std::vector<short> samples;
-    samples.reserve(tileWidth * tileHeight);
-    for (int y = 0; y < smallSize.height; y += tileHeight) {
-        for (int x = 0; x < smallSize.width; x += tileWidth) {
-            const cv::Rect tile(x, y, std::min(tileWidth, smallSize.width - x),
-                                std::min(tileHeight, smallSize.height - y));
-            if (tile.area() < 64)
-                continue;
-            cv::Mat values = residual(tile);
-            samples.clear();
-            for (int row = 0; row < values.rows; ++row) {
-                const auto* begin = values.ptr<short>(row);
-                samples.insert(samples.end(), begin, begin + values.cols);
-            }
-            auto median = samples.begin() + samples.size() / 2;
-            std::nth_element(samples.begin(), median, samples.end());
-            const int offset = *median;
-            if (std::abs(offset) < minimumShift)
-                continue;
-            const auto supported = std::count_if(samples.begin(), samples.end(), [offset, fitTolerance](short v) {
-                return std::abs(v - offset) <= fitTolerance;
-            });
-            if (!hasLightingConsensus(static_cast<int>(supported), static_cast<int>(samples.size())))
-                continue;
-            cv::subtract(values, cv::Scalar(offset), values);
-            eligible(tile).setTo(broadIllumination);
-        }
-    }
-    cv::accumulateWeighted(smallGray, illuminationBackground_, backgroundAlpha, stable);
-    const cv::Mat broadFit = eligible.clone();
-    if (cv::countNonZero(broadFit) > 0) {
-        cv::Mat changedStructure = cv::Mat::zeros(smallSize, CV_8U);
-        for (int y = 0; y < residual.rows; ++y) {
-            const auto* row = residual.ptr<short>(y);
-            const auto* above = residual.ptr<short>(std::max(0, y - 1));
-            auto* changed = changedStructure.ptr<unsigned char>(y);
-            for (int x = 0; x < residual.cols; ++x) {
-                const int gradientChange =
-                    std::abs(row[x] - row[std::max(0, x - 1)]) + std::abs(row[x] - above[x]);
-                if (std::abs(row[x]) > fitTolerance || gradientChange >= textureTolerance)
-                    changed[x] = 255;
-            }
-        }
-        // Protect pixels around changed edges as well. Never veto a whole frame.
-        cv::dilate(changedStructure, changedStructure, cv::Mat());
-        eligible.setTo(0, changedStructure);
-    }
-    addLocalIllumination(delta, smallGray, reference, smallForeground, broadFit,
-                         illuminationLumaRange_, minimumShift, fitTolerance, textureTolerance, eligible);
-    cv::resize(eligible, explained, foreground.size(), 0, 0, cv::INTER_NEAREST);
-    cv::bitwise_and(explained, foreground, explained);
-    return cv::countNonZero(explained);
 }
 
 cv::Mat MotionPipeline::poolForegroundDensity(const cv::Mat& l1Mask) const {
@@ -676,7 +479,7 @@ void MotionPipeline::buildL3RainNoiseEvidence(const cv::Mat& l1Mask, const cv::M
 void MotionPipeline::classifyCurrentComponents(
     const cv::Mat& labels, int labelCount, const std::vector<int>& componentPixels,
     const std::vector<unsigned char>& repetitiveComponents, const std::vector<int>& rainPixels,
-    const cv::Mat* illuminated, FrameResult& result, cv::Mat* validMask) const {
+    FrameResult& result, cv::Mat* validMask) const {
 
     if (validMask) {
         *validMask = cv::Mat::zeros(size_, CV_8U);
@@ -686,48 +489,9 @@ void MotionPipeline::classifyCurrentComponents(
         return;
     }
 
-    enum class ValidComponent : unsigned char { Rejected, Keep, SubtractLocal };
-    std::vector<ValidComponent> validComponent;
+    std::vector<unsigned char> validComponent;
     if (validMask) {
-        validComponent.assign(static_cast<std::size_t>(labelCount), ValidComponent::Rejected);
-    }
-    std::vector<IlluminationCoverage> lightPixels;
-    if (illuminated) {
-        lightPixels.resize(static_cast<std::size_t>(labelCount));
-        for (int y = 0; y < labels.rows; ++y) {
-            const int* ids = labels.ptr<int>(y);
-            const auto* light = illuminated->ptr<unsigned char>(y);
-            for (int x = 0; x < labels.cols; ++x) {
-                if (light[x] == broadIllumination)
-                    ++lightPixels[static_cast<std::size_t>(ids[x])].broad;
-                else if (light[x] == localIllumination)
-                    ++lightPixels[static_cast<std::size_t>(ids[x])].local;
-            }
-        }
-    }
-    const bool applyLight = illuminated && cfg_.l1IlluminationMode == 2;
-    bool allowLocal = true;
-    if (illuminated) {
-        int broadRetained = 0;
-        int localExplained = 0;
-        for (int id = 1; id < labelCount; ++id) {
-            const auto idx = static_cast<std::size_t>(id);
-            const int total = componentPixels[idx];
-            if (repetitiveComponents[idx] || rainPixels[idx] == total)
-                continue;
-            const auto& coverage = lightPixels[idx];
-            broadRetained += total - coverage.broad;
-            if (coverage.explainsLocalChange(total))
-                localExplained += coverage.local;
-        }
-        const int localRetained = broadRetained - localExplained;
-        if (localExplained > 0 && !hasLightingConsensus(localExplained, broadRetained)) {
-            // A small isolated patch can be well explained while nearby motion
-            // still remains. Require dominant local evidence to veto the frame.
-            const double framePixels = static_cast<double>(labels.total());
-            allowLocal = static_cast<double>(broadRetained) / framePixels < cfg_.eventMinValidRatio ||
-                         static_cast<double>(localRetained) / framePixels >= cfg_.eventMinValidRatio;
-        }
+        validComponent.assign(static_cast<std::size_t>(labelCount), 0);
     }
 
     for (int id = 1; id < labelCount; ++id) {
@@ -758,38 +522,23 @@ void MotionPipeline::classifyCurrentComponents(
             continue;
         }
 
-        // Keep the original L2/L3 histories and their decision. Illumination
-        // may only subtract from pixels that the original pipeline accepts.
-        const auto coverage = illuminated ? lightPixels[idx] : IlluminationCoverage{};
-        const bool applyLocal = allowLocal && coverage.explainsLocalChange(total);
-        const int explained = coverage.broad + (applyLocal ? coverage.local : 0);
-        result.validIlluminationPixels += explained;
-        const int retained = applyLight ? total - explained : total;
-        if (retained == 0) {
-            ++result.fullyExplainedComponents;
-            continue;
-        }
         ++result.validComponents;
         if (validMask) {
-            validComponent[idx] = applyLocal ? ValidComponent::SubtractLocal : ValidComponent::Keep;
+            validComponent[idx] = 1;
         }
-        result.validPixels += retained;
+        result.validPixels += total;
     }
 
     // Full VALID mask is an optional observability output only.
     if (validMask) {
         for (int y = 0; y < labels.rows; ++y) {
             const int* lp = labels.ptr<int>(y);
-            const auto* light = applyLight ? illuminated->ptr<unsigned char>(y) : nullptr;
             uchar* vp = validMask->ptr<uchar>(y);
             for (int x = 0; x < labels.cols; ++x) {
-                const auto verdict = validComponent[static_cast<std::size_t>(lp[x])];
-                if (verdict == ValidComponent::Rejected)
-                    continue;
-                if (light && (light[x] == broadIllumination ||
-                              (light[x] == localIllumination && verdict == ValidComponent::SubtractLocal)))
-                    continue;
-                vp[x] = 255;
+                const int id = lp[x];
+                if (id > 0 && validComponent[static_cast<std::size_t>(id)] != 0) {
+                    vp[x] = 255;
+                }
             }
         }
     }
@@ -844,9 +593,6 @@ FrameResult MotionPipeline::process(const cv::Mat& gray, std::int64_t ptsNs, cv:
     // salt/pepper MOG2 specks before connected-component logic.
     cv::Mat l1;
     cv::morphologyEx(rawBinary, l1, cv::MORPH_OPEN, cleanupKernel_);
-    cv::Mat illuminated;
-    if (cfg_.l1IlluminationMode != 0)
-        result.l1IlluminationPixels = explainIllumination(gray, l1, illuminated);
     perf.mark(MotionStage::Cleanup);
 
     // ------------------------------
@@ -900,18 +646,12 @@ FrameResult MotionPipeline::process(const cv::Mat& gray, std::int64_t ptsNs, cv:
     // EVENT EVIDENCE DECISION
     // ------------------------------
     classifyCurrentComponents(labels, labelCount, componentPixels, repetitiveComponents, rainPixels,
-                              result.l1IlluminationPixels > 0 ? &illuminated : nullptr,
                               result, validDebug);
 
     result.validRatio =
         l1.total() > 0 ? static_cast<double>(result.validPixels) / static_cast<double>(l1.total())
                        : 0.0;
     result.hasValidMotion = result.warmupDone && result.validRatio >= cfg_.eventMinValidRatio;
-    if (cfg_.l1IlluminationMode == 1 && result.hasValidMotion) {
-        const auto remaining = result.validPixels - result.validIlluminationPixels;
-        result.illuminationWouldSuppressMotion =
-            static_cast<double>(remaining) / static_cast<double>(l1.total()) < cfg_.eventMinValidRatio;
-    }
     perf.mark(MotionStage::Decision);
 
     if (l1Debug) {
