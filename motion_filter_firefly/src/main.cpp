@@ -437,6 +437,9 @@ int main(int argc, char** argv) {
 
         long long analysisFrames = 0;
         long long motionFrames = 0;
+        int illuminationFrames = 0;
+        int peakIlluminationPixels = 0;
+        int illuminationSuppressionFrames = 0;
         std::int64_t firstPts = -1, lastPts = 0, lastDur = 0, nextLogPts = 0;
         const auto wallStart = Clock::now();
         GrayFrame frame;
@@ -495,7 +498,7 @@ int main(int argc, char** argv) {
             if (writer.hasError())
                 throw std::runtime_error(writer.errorMessage());
             if (!motion) {
-                motion = std::make_unique<MotionPipeline>(cfg, frame.fps, frame.image.size());
+                motion = std::make_unique<MotionPipeline>(cfg, frame.fps, frame.image.size(), frame.lumaRange);
                 if (l2Capture) {
                     try {
                         l2capture::Header h;
@@ -642,6 +645,11 @@ int main(int argc, char** argv) {
                       << '\n';
             }
 
+            if (r.l1IlluminationPixels > 0) {
+                ++illuminationFrames;
+                peakIlluminationPixels = std::max(peakIlluminationPixels, r.l1IlluminationPixels);
+            }
+            illuminationSuppressionFrames += r.illuminationWouldSuppressMotion;
             if (frame.ptsNs - firstPts >= nextLogPts) {
                 LogLine(std::cout)
                     << "[STAT] t=" << f2(sec(frame.ptsNs - firstPts)) << "s"
@@ -654,6 +662,17 @@ int main(int argc, char** argv) {
                     << " motion=" << (r.hasValidMotion ? 1 : 0)
                     << " events=" << events->eventCount() << "\n";
                 nextLogPts += static_cast<std::int64_t>(cfg.statsIntervalSec * 1e9);
+                if (cfg.l1IlluminationMode != 0) {
+                    LogLine(std::cout) << "[ILLUMINATION] t=" << f2(sec(frame.ptsNs - firstPts))
+                                       << "s mode=" << cfg.l1IlluminationMode
+                                       << " frames_with_evidence=" << illuminationFrames
+                                       << " peak_l1_px=" << peakIlluminationPixels
+                                       << " would_suppress_motion_frames=" << illuminationSuppressionFrames
+                                       << '\n';
+                    illuminationFrames = 0;
+                    peakIlluminationPixels = 0;
+                    illuminationSuppressionFrames = 0;
+                }
             }
             if (measure) {
                 const double ptsGapMs = previousPerfPts >= 0

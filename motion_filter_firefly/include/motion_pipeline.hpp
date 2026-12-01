@@ -15,6 +15,9 @@ struct FrameResult {
     double fgRatio = 0.0;
     int l1RawPixels = 0;
     int l1Pixels = 0;
+    int l1IlluminationPixels = 0;
+    int validIlluminationPixels = 0;
+    bool illuminationWouldSuppressMotion = false;
 
     // L2 is evidence only. It does not destructively modify L1.
     int l2RepeatEvidencePixels = 0;
@@ -48,7 +51,8 @@ struct FrameResult {
 
 class MotionPipeline {
   public:
-    MotionPipeline(const Config& cfg, double sourceFps, const cv::Size& analysisSize);
+    MotionPipeline(const Config& cfg, double sourceFps, const cv::Size& analysisSize,
+                   cv::Range lumaRange = {0, 256});
 
     FrameResult process(const cv::Mat& gray, std::int64_t ptsNs, cv::Mat* l1Debug = nullptr,
                         cv::Mat* l2RepeatDebug = nullptr, cv::Mat* l3RainNoiseDebug = nullptr,
@@ -89,6 +93,7 @@ class MotionPipeline {
     }
 
   private:
+    int explainIllumination(const cv::Mat& gray, const cv::Mat& foreground, cv::Mat& explained);
     cv::Mat poolForegroundDensity(const cv::Mat& l1Mask) const;
     bool otsuHighMask(const cv::Mat& values, cv::Mat& highMask, float& threshold) const;
 
@@ -126,11 +131,13 @@ class MotionPipeline {
     void classifyCurrentComponents(const cv::Mat& labels, int labelCount,
                                    const std::vector<int>& componentPixels,
                                    const std::vector<unsigned char>& repetitiveComponents,
-                                   const std::vector<int>& rainPixels, FrameResult& result,
+                                   const std::vector<int>& rainPixels, const cv::Mat* illuminated,
+                                   FrameResult& result,
                                    cv::Mat* validMask) const;
 
     Config cfg_;
     cv::Size size_;
+    cv::Range illuminationLumaRange_;
     double analysisFps_ = 0.0;
 
     // L1
@@ -138,6 +145,7 @@ class MotionPipeline {
     cv::UMat mogInput_, mogMask_;
     int mogHistory_ = 1;
     cv::Mat cleanupKernel_;
+    cv::Mat illuminationBackground_;
 
     // L2: local-grid recurrence prior + current component containment.
     int cellSizePx_ = 1;

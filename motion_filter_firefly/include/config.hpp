@@ -41,6 +41,7 @@ struct Config {
     double l1LearningRate = -1.0;
     int l1OpenclEnabled = 0;
     int l1OpenKernelSize = 3;
+    int l1IlluminationMode = 0; // 0 off, 1 observe, 2 filter.
     int l2HistoryFrames = 0; // 0 follows l1_history_frames, as before.
     int l2RepeatNeighborhoodSize = 3;
     int l3LocationNeighborhoodSize = 3;
