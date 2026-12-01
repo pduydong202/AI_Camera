@@ -444,6 +444,11 @@ int main(int argc, char** argv) {
         const auto wallStart = Clock::now();
         GrayFrame frame;
         const bool measure = cfg.perfStatsEnabled != 0;
+        const bool measureBandwidth = source.isRtsp();
+        auto bandwidthStart = wallStart;
+        auto previousVideoBytes = source.receivedVideoBytes();
+        long long previousBandwidthMotion = 0;
+        bool bandwidthWarmup = false;
         PerformanceWindow perf;
         auto perfStart = wallStart;
         double previousProcessCpu = measure ? processCpuSeconds() : 0.0;
@@ -672,6 +677,28 @@ int main(int argc, char** argv) {
                     illuminationFrames = 0;
                     peakIlluminationPixels = 0;
                     illuminationSuppressionFrames = 0;
+                }
+            }
+            if (measureBandwidth) {
+                bandwidthWarmup |= !r.warmupDone;
+                const auto now = Clock::now();
+                const auto span = now - bandwidthStart;
+                const auto durationMs =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(span).count();
+                if (durationMs > 0 && span >= std::chrono::duration<double>(cfg.statsIntervalSec)) {
+                    const auto bytes = source.receivedVideoBytes();
+                    const auto endMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Sys::now().time_since_epoch()).count();
+                    const char* phase = bandwidthWarmup ? "warmup"
+                        : motionFrames > previousBandwidthMotion ? "motion" : "idle";
+                    LogLine(std::cout) << "[BANDWIDTH] end_ms=" << endMs
+                                       << " duration_ms=" << durationMs
+                                       << " bytes=" << bytes - previousVideoBytes
+                                       << " phase=" << phase << '\n';
+                    bandwidthStart = now;
+                    previousVideoBytes = bytes;
+                    previousBandwidthMotion = motionFrames;
+                    bandwidthWarmup = false;
                 }
             }
             if (measure) {

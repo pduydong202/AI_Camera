@@ -265,6 +265,9 @@ void GstMppSource::installInputTimeline() {
             if (self->hasError_.load()) return GST_PAD_PROBE_DROP;
             auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
             if (!buffer) return GST_PAD_PROBE_OK;
+            // Count compressed video once before the analysis and recorder split.
+            self->receivedVideoBytes_.fetch_add(gst_buffer_get_size(buffer),
+                                                std::memory_order_relaxed);
             try {
                 if (!self->startupGate_.opened()) {
                     GstMapInfo map{};
