@@ -41,6 +41,21 @@ int main(int argc, char** argv) {
         const auto text = content.str();
         const fs::path dir = argv[2];
         fs::create_directories(dir);
+        const fs::path legacyPath = dir / "legacy_illumination.yaml";
+        {
+            std::ofstream out(legacyPath);
+            const bool hasLegacyKey = text.rfind("l1_illumination_mode:", 0) == 0 ||
+                                      text.find("\nl1_illumination_mode:") != std::string::npos;
+            out << (hasLegacyKey ? replace(text, "l1_illumination_mode", "2")
+                                 : text + "\nl1_illumination_mode: 2\n");
+        }
+        const auto legacy = loadConfig(legacyPath.string());
+        check(legacy.l1OpenKernelSize == good.l1OpenKernelSize &&
+                  legacy.l2HistoryFrames == good.l2HistoryFrames &&
+                  legacy.l3LocationNeighborhoodSize == good.l3LocationNeighborhoodSize &&
+                  legacy.eventMinValidRatio == good.eventMinValidRatio &&
+                  legacy.recordDestination == good.recordDestination,
+              "Retired illumination mode changed the loaded configuration");
         unsigned rejected = 0;
         auto reject = [&](const std::string& value, bool camera = false) {
             const auto path = dir / ("bad" + std::to_string(rejected) + ".yaml");
@@ -72,7 +87,6 @@ int main(int argc, char** argv) {
         reject(replace(text, "l1_learning_rate", "1.1"));
         reject(replace(text, "l1_opencl_enabled", "2"));
         reject(replace(text, "l1_open_kernel_size", "2"));
-        reject(replace(text, "l1_illumination_mode", "3"));
         reject(replace(text, "l2_history_frames", "-1"));
         reject(replace(text, "l2_repeat_neighborhood_size", "0"));
         reject(replace(text, "l3_location_neighborhood_size", "4"));
@@ -116,7 +130,7 @@ int main(int argc, char** argv) {
         check(masked.find("secret") == std::string::npos &&
                   masked.find("other") == std::string::npos,
               "Multiple credentials leaked");
-        std::cout << "PASS: config/camera schema, " << rejected
+        std::cout << "PASS: config/camera schema and legacy key, " << rejected
                   << " invalid cases rejected, URL credentials redacted\n";
         return 0;
     } catch (const std::exception& e) {

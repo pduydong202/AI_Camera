@@ -62,7 +62,8 @@ Config loadConfig(const std::string& path) {
     if (!fs.isOpened())
         throw std::runtime_error("Cannot open config: " + path);
     Config c{};
-    std::set<std::string> allowed{"cameras"};
+    // A retired key may still be present in existing Firefly configurations.
+    std::set<std::string> allowed{"cameras", "l1_illumination_mode"};
 #define R(k, f)                                                                                    \
     do {                                                                                           \
         allowed.insert(k);                                                                         \
@@ -90,7 +91,6 @@ Config loadConfig(const std::string& path) {
     R("l1_learning_rate", l1LearningRate);
     R("l1_opencl_enabled", l1OpenclEnabled);
     R("l1_open_kernel_size", l1OpenKernelSize);
-    R("l1_illumination_mode", l1IlluminationMode);
     R("l2_history_frames", l2HistoryFrames);
     R("l2_repeat_neighborhood_size", l2RepeatNeighborhoodSize);
     R("l3_location_neighborhood_size", l3LocationNeighborhoodSize);
@@ -169,8 +169,6 @@ Config loadConfig(const std::string& path) {
     positive("tawl_width_frame_ratio", c.tawlWidthFrameRatio);
     positive("l1_history_frames", c.l1HistoryFrames);
     positive("l1_var_threshold", c.l1VarThreshold);
-    if (c.l1IlluminationMode < 0 || c.l1IlluminationMode > 2)
-        throw std::runtime_error("l1_illumination_mode must be 0 (off), 1 (observe), or 2 (filter)");
     if (!std::isfinite(c.l1LearningRate) ||
         (c.l1LearningRate != -1.0 && (c.l1LearningRate < 0 || c.l1LearningRate > 1)))
         throw std::runtime_error("l1_learning_rate must be -1 (automatic) or in [0,1]");
