@@ -75,6 +75,10 @@ class GstMppSource {
         return isRtsp_;
     }
 
+    std::uint64_t receivedVideoBytes() const {
+        return receivedVideoBytes_.load(std::memory_order_relaxed);
+    }
+
     int samplingBurstFrames() const {
         return liveBudget_.burstFrames();
     }
@@ -132,6 +136,7 @@ class GstMppSource {
     SourceTimeline sourceTimeline_;
     StartupKeyframeGate startupGate_;
     std::unique_ptr<RtspTailGuard> rtspTailGuard_;
+    std::atomic<std::uint64_t> receivedVideoBytes_{0};
     std::atomic<std::uint64_t> decodedFrames_{0};
     std::uint64_t lastPulledSequence_ = 0;
 
