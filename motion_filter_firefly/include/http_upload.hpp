@@ -26,10 +26,12 @@ class HttpRuntime {
 // Producers never wait for the network; exceeding the byte budget aborts this event.
 class HttpUpload {
   public:
+    enum class Completion { Acknowledged, Rejected, Conflict, Unconfirmed, Incomplete };
+
     HttpUpload(std::string url, std::string token, std::size_t maxBytes, double timeoutSec);
     ~HttpUpload();
     bool push(const std::uint8_t* data, std::size_t size) noexcept;
-    bool finish(double waitSec = -1);
+    Completion finish(double waitSec = -1);
     void cancel() noexcept;
     bool failed() const { return failed_.load(); }
     std::string error() const;
@@ -47,6 +49,8 @@ class HttpUpload {
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     bool eof_ = false, consumedEof_ = false, done_ = false;
+    bool acknowledged_ = false;
+    long responseCode_ = 0;
     std::atomic<bool> failed_{false};
     std::string error_;
     std::thread thread_;

@@ -5,7 +5,7 @@ temporary_dir=$(mktemp -d)
 active_launcher=
 cleanup_test() {
     if (($? != 0)); then
-        for trace in run cancel stall; do
+        for trace in run cancel stall mixed fatal shutdown_failure logger_failure; do
             if [[ -f $temporary_dir/$trace.txt ]]; then tail -n 20 -- "$temporary_dir/$trace.txt" >&2; fi
         done
     fi
@@ -57,6 +57,7 @@ sed -e "s#^output_root:.*#output_root: \"$temporary_dir/output\"#" \
     -e 's/^perf_stats_enabled:.*/perf_stats_enabled: 0/' \
     -e 's/^evidence_sample_clip_count:.*/evidence_sample_clip_count: 0/' \
     config.yaml > "$MOTION_CONFIG_FILE"
+cp -- "$MOTION_CONFIG_FILE" "$temporary_dir/base-config.yaml"
 literal_url='rtsp://user:literal$word@host/cam?x=$(touch SHOULD_NOT_EXIST)&y=a=b#fragment'
 printf 'CAM01_RTSP="%s"\nVIDEO_SERVER_URL=http://127.0.0.1:8080\nVIDEO_SERVER_TOKEN=test-secret\n' "$literal_url" > "$MOTION_ENV_FILE"
 bash run.sh --replicas 3 --dry-run > "$temporary_dir/plan.txt"
@@ -125,7 +126,74 @@ awk '/cameras_with_recent_frames=1\/1/ {seen=1}
 printf '\n  - { id: cam02, url_env: CAM02_RTSP, codec: h264, gop_hint_sec: 0.0 }\n' >> "$MOTION_CONFIG_FILE"
 if bash run.sh --dry-run > "$temporary_dir/missing.txt" 2>&1; then printf 'Missing URL accepted.\n' >&2; exit 1; fi
 if bash run.sh --replicas 2 --dry-run > "$temporary_dir/multi.txt" 2>&1; then printf 'Ambiguous replication accepted.\n' >&2; exit 1; fi
-sed "s#^output_root:.*#output_root: \"$temporary_dir/output\"#" config.yaml > "$MOTION_CONFIG_FILE"
-printf 'CAM01_RTSP=rtsp://host/fatal\nVIDEO_SERVER_URL=http://127.0.0.1:8080\nVIDEO_SERVER_TOKEN=test-secret\n' > "$MOTION_ENV_FILE"
-if bash run.sh --replicas 2 --seconds 3 > "$temporary_dir/fatal.txt" 2>&1; then printf 'Early camera failure was hidden.\n' >&2; exit 1; fi
-printf 'PASS: missing camera URL, ambiguous replication and fatal child failure rejected\n'
+printf 'PASS: missing camera URL and ambiguous replication rejected\n'
+
+cp -- "$temporary_dir/base-config.yaml" "$MOTION_CONFIG_FILE"
+for n in {2..7}; do
+    printf '  - { id: cam%02d, url_env: CAM%02d_RTSP, codec: h264, gop_hint_sec: 0.0 }\n' "$n" "$n"
+done >> "$MOTION_CONFIG_FILE"
+mkdir -p "$temporary_dir/mixed_args"
+export MOTION_TEST_ARGS_DIR="$temporary_dir/mixed_args"
+{
+    printf 'CAM01_RTSP=rtsp://host/fatal\n'
+    for n in {2..7}; do printf 'CAM%02d_RTSP=rtsp://host/healthy\n' "$n"; done
+    printf 'VIDEO_SERVER_URL=http://127.0.0.1:8080\nVIDEO_SERVER_TOKEN=test-secret\n'
+} > "$MOTION_ENV_FILE"
+status=0
+mixed_started=$SECONDS
+timeout -k 3s 12s bash run.sh --seconds 3 > "$temporary_dir/mixed.txt" 2>&1 || status=$?
+[[ $status == 1 ]]
+((SECONDS-mixed_started>=2))
+mixed_log=$(sed -n 's/.* logs=//p' "$temporary_dir/mixed.txt" | head -1)
+[[ $(grep -c 'camera=cam01 failed exit=2' "$temporary_dir/mixed.txt") == 1 ]]
+grep -q 'cameras_with_recent_frames=6/7 active_supervisors=6 failed_cameras=1' "$temporary_dir/mixed.txt"
+grep -q '^camera=cam01 supervisor_pid=[0-9]* exit=2 status=failed$' "$mixed_log/exits.txt"
+[[ $(grep -c '^camera=cam0[2-7] supervisor_pid=[0-9]* exit=0 status=stopped$' "$mixed_log/exits.txt") == 6 ]]
+for file in "$MOTION_TEST_ARGS_DIR"/*.args; do
+    pid=$(sed -n '2p' "$file")
+    if kill -0 "$pid" 2>/dev/null; then printf 'Mixed run left a camera running.\n' >&2; exit 1; fi
+done
+printf 'PASS: one fatal camera stays down and six healthy cameras finish the duration\n'
+
+sed -i 's|rtsp://host/healthy|rtsp://host/fatal|; s|CAM01_RTSP=rtsp://host/fatal|CAM01_RTSP=rtsp://host/exit-zero|' "$MOTION_ENV_FILE"
+status=0
+timeout -k 3s 12s bash run.sh --seconds 30 > "$temporary_dir/fatal.txt" 2>&1 || status=$?
+[[ $status == 1 ]]
+grep -q '\[RUN\] All camera supervisors exited.' "$temporary_dir/fatal.txt"
+[[ $(grep -c 'camera=cam0[1-7] failed exit=' "$temporary_dir/fatal.txt") == 7 ]]
+fatal_log=$(sed -n 's/.* logs=//p' "$temporary_dir/fatal.txt" | head -1)
+grep -q '^camera=cam01 supervisor_pid=[0-9]* exit=0 status=failed$' "$fatal_log/exits.txt"
+[[ $(grep -c '^camera=cam0[2-7] supervisor_pid=[0-9]* exit=2 status=failed$' "$fatal_log/exits.txt") == 6 ]]
+printf 'PASS: all cameras down returns promptly and preserves each exit code\n'
+
+cp -- "$temporary_dir/base-config.yaml" "$MOTION_CONFIG_FILE"
+printf 'CAM01_RTSP=rtsp://host/fail-on-stop\nVIDEO_SERVER_URL=http://127.0.0.1:8080\nVIDEO_SERVER_TOKEN=test-secret\n' > "$MOTION_ENV_FILE"
+status=0
+bash run.sh --seconds 1 > "$temporary_dir/shutdown_failure.txt" 2>&1 || status=$?
+[[ $status == 1 ]]
+shutdown_log=$(sed -n 's/.* logs=//p' "$temporary_dir/shutdown_failure.txt" | head -1)
+grep -q '^camera=cam01 supervisor_pid=[0-9]* exit=7 status=failed$' "$shutdown_log/exits.txt"
+printf 'PASS: failure on requested stop retains the child exit code\n'
+
+mkdir -p "$temporary_dir/logger_failure_args"
+export MOTION_TEST_ARGS_DIR="$temporary_dir/logger_failure_args"
+sed -i 's|rtsp://host/fail-on-stop|rtsp://host/healthy|' "$MOTION_ENV_FILE"
+bash run.sh --replicas 2 --seconds 30 > "$temporary_dir/logger_failure.txt" 2>&1 &
+active_launcher=$!
+for ((attempt=0;attempt<50;++attempt)); do
+    [[ -s $MOTION_TEST_ARGS_DIR/cam01_r02.args ]] && break
+    sleep 0.1
+done
+[[ -s $MOTION_TEST_ARGS_DIR/cam01_r02.args ]]
+logger_pid=$(pgrep -P "$active_launcher" -f 'python3 tools/camera_logs.py')
+kill -TERM "$logger_pid"
+status=0
+wait "$active_launcher" || status=$?
+active_launcher=
+[[ $status == 1 ]]
+grep -q '\[RUN\] Camera log reader exited early.' "$temporary_dir/logger_failure.txt"
+for file in "$MOTION_TEST_ARGS_DIR"/*.args; do
+    pid=$(sed -n '2p' "$file")
+    if kill -0 "$pid" 2>/dev/null; then printf 'Logger failure left a camera running.\n' >&2; exit 1; fi
+done
+printf 'PASS: shared FIFO reader failure still stops all cameras\n'

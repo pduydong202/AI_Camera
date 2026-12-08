@@ -623,8 +623,8 @@ int main(int argc, char** argv) {
             const auto eventStart = measure ? Clock::now() : Clock::time_point{};
             if (auto signal = events->process(r.hasValidMotion, frame.ptsNs, frame.durationNs)) {
                 if (signal->type == EventSignal::Type::Start) {
-                    starts[signal->eventId] = signal->ptsNs;
                     recorder.startEvent(signal->eventId, signal->ptsNs);
+                    starts[signal->eventId] = signal->ptsNs;
                     if (eventMasks)
                         eventMasks->startEvent(signal->eventId, signal->ptsNs);
                     LogLine(std::cout) << "[EVENT START] " << signal->eventId
@@ -826,6 +826,14 @@ int main(int argc, char** argv) {
             eventMasks->close();
         }
         writer.close();
+        if (cfg.recordEnabled && cfg.recordDestination == "http") {
+            const auto unconfirmed = writer.unconfirmedEvents();
+            LogLine(std::cout) << "[DELIVERY SUMMARY] camera=" << cfg.recordCameraId
+                               << " session=" << cfg.recordSessionId
+                               << " ready=" << writer.sentEvents()
+                               << " failed=" << writer.lostEvents() - unconfirmed
+                               << " unconfirmed=" << unconfirmed << '\n';
+        }
         if (writer.hasError()) {
             progress.fatal();
             throw std::runtime_error(writer.errorMessage());

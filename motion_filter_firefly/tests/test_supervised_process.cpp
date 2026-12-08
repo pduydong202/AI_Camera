@@ -66,6 +66,14 @@ int worker(int argc, char** argv) {
     }
     if (mode == "cancel_backoff")
         return recovery::retryExitCode;
+    if (mode == "cancel_clean" || mode == "cancel_failed") {
+        std::signal(SIGINT, stopNow);
+        progress.frame();
+        while (!stopFlag.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        progress.finishing();
+        return mode == "cancel_failed" ? 42 : 0;
+    }
     progress.frame();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     progress.finishing();
@@ -85,13 +93,15 @@ int main(int argc, char** argv) {
         const recovery::Options options{.25, .25, .25, .1, .2, .5};
         for (const std::string mode :
              {"healthy", "transient", "startup_hang", "frame_hang", "shutdown_hang", "crash",
-              "fatal", "cancel_hang", "cancel_backoff", "fatal_cleanup_hang"}) {
+              "fatal", "cancel_hang", "cancel_backoff", "cancel_clean", "cancel_failed",
+              "fatal_cleanup_hang"}) {
             const auto dir = base / mode;
             fs::create_directories(dir);
             stopFlag = false;
             std::ostringstream log;
             std::thread cancel;
-            if (mode == "cancel_hang" || mode == "cancel_backoff")
+            if (mode == "cancel_hang" || mode == "cancel_backoff" || mode == "cancel_clean" ||
+                mode == "cancel_failed")
                 cancel = std::thread([] {
                     std::this_thread::sleep_for(std::chrono::milliseconds(150));
                     stopFlag = true;
@@ -110,11 +120,14 @@ int main(int argc, char** argv) {
             const bool twice = mode == "transient" || mode == "startup_hang" ||
                                mode == "frame_hang" || mode == "shutdown_hang" || mode == "crash";
             check(attempts == (twice ? 2U : 1U), "Wrong retry count or overlapping worker");
-            check(code ==
-                      ((mode == "fatal" || mode == "cancel_hang" || mode == "fatal_cleanup_hang")
-                           ? 1
-                           : 0),
-                  "Wrong supervisor exit");
+            int expectedCode = 0;
+            if (mode == "fatal")
+                expectedCode = 1;
+            if (mode == "cancel_hang" || mode == "fatal_cleanup_hang")
+                expectedCode = 128 + SIGKILL;
+            if (mode == "cancel_failed")
+                expectedCode = 42;
+            check(code == expectedCode, "Wrong supervisor exit");
             check(elapsed < 4, "Recovery or shutdown exceeded test deadline");
             for (unsigned i = 1; i <= attempts; ++i) {
                 pid_t pid = 0;

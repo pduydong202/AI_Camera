@@ -110,7 +110,8 @@ printf '%s\n' "$inventory" > "$log_dir/camera_inventory.tsv"
 printf 'run_id=%s\ncameras=%s\nseconds=%s\n' "$tag" "${#ids[@]}" "$duration" > "$log_dir/run.txt"
 sha256sum src/*.cpp include/*.hpp > "$log_dir/source_sha256.txt"
 sha256sum run.sh tools/{system_snapshot,collect,summarize,log_segments}.sh \
-    tools/{camera_logs,diagnostic_retention,summarize_rss,pack_evidence}.py > "$log_dir/script_sha256.txt"
+    tools/{camera_logs,diagnostic_retention,summarize_rss,summarize_delivery,pack_evidence}.py \
+    > "$log_dir/script_sha256.txt"
 sha256sum -- "$binary" > "$log_dir/binary_sha256.txt"
 date -Ins > "$log_dir/date.txt"
 if command -v gst-inspect-1.0 >/dev/null; then
@@ -123,30 +124,61 @@ if command -v gst-inspect-1.0 >/dev/null; then
     fi
 fi
 
-declare -a pids=()
+declare -a pids=() stop_sent=()
 runtime_dir=$(mktemp -d)
 logger_pid=
 stopping=0
 cleaned=0
 failed=0
-on_signal() { stopping=1; }
+failed_cameras=0
+active_cameras=0
+stop_cameras() {
+    local index
+    for index in "${!pids[@]}"; do
+        [[ ! -v stop_sent[$index] ]] || continue
+        stop_sent[$index]=1
+        kill -TERM "${pids[$index]}" 2>/dev/null || true
+    done
+}
+on_signal() {
+    stopping=1
+    stop_cameras
+}
+reap_camera() {
+    local index=$1 phase=$2 status=0 outcome=stopped
+    local pid=${pids[$index]}
+    wait "$pid" || status=$?
+    unset "pids[$index]"
+    active_cameras=$((active_cameras-1))
+    if [[ $phase == unexpected ]] || ((status!=0)); then
+        outcome=failed
+        failed=1
+        ((failed_cameras+=1))
+        printf '[RUN] camera=%s failed exit=%s; inspect its log.\n' "${ids[$index]}" "$status" >&2
+    fi
+    printf 'camera=%s supervisor_pid=%s exit=%s status=%s\n' \
+        "${ids[$index]}" "$pid" "$status" "$outcome" >> "$log_dir/exits.txt" || failed=1
+}
 cleanup() {
     ((cleaned==0)) || return 0
     cleaned=1
-    trap - EXIT INT TERM
-    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    trap - EXIT
+    trap '' INT TERM
+    stop_cameras
     for i in "${!pids[@]}"; do
-        status=0; wait "${pids[$i]}" || status=$?
-        printf 'camera=%s supervisor_pid=%s exit=%s\n' "${ids[$i]}" "${pids[$i]}" "$status" >> "$log_dir/exits.txt"
-        if ((status!=0)); then failed=1; fi
+        reap_camera "$i" shutdown
     done
     if [[ -n $logger_pid ]]; then
         # Writers have exited. Flush any queued bytes, including partial lines.
-        touch -- "$runtime_dir/stopped"
+        if ! touch -- "$runtime_dir/stopped"; then
+            failed=1
+            kill -TERM "$logger_pid" 2>/dev/null || true
+        fi
         wait "$logger_pid" || failed=1
     fi
-    rm -f -- "$runtime_dir"/*.fifo "$runtime_dir/count" "$runtime_dir/count.tmp" "$runtime_dir/stopped"
-    rmdir -- "$runtime_dir"
+    rm -f -- "$runtime_dir"/*.fifo "$runtime_dir/count" "$runtime_dir/count.tmp" "$runtime_dir/stopped" || failed=1
+    rmdir -- "$runtime_dir" || failed=1
+    trap - INT TERM
 }
 sample_system() {
     if [[ ! -e $log_dir/.low_space ]]; then
@@ -160,10 +192,12 @@ for id in "${ids[@]}"; do mkfifo -- "$runtime_dir/$id.fifo"; done
 python3 tools/camera_logs.py "$log_dir" "$runtime_dir" "${settings[rtsp_stall_timeout_sec]}" "${ids[@]}" 9>&- &
 logger_pid=$!
 for i in "${!ids[@]}"; do
+    ((stopping==0)) || break
     MOTION_RUN_ID="$tag" MOTION_LAUNCHER_PID="$$" MOTION_LOG_DIR="$log_dir" \
         stdbuf -oL -eL "$binary" "${urls[$i]}" "$config_file" "${ids[$i]}" "${codecs[$i]}" "${gops[$i]}" \
         > "$runtime_dir/${ids[$i]}.fifo" 2>&1 9>&- &
     pids+=("$!")
+    ((active_cameras+=1))
     printf '%s\t%s\n' "$!" "${ids[$i]}" >> "$log_dir/supervisors.tsv"
 done
 started=$SECONDS
@@ -173,29 +207,38 @@ snapshot_done=0
 printf '[RUN] cameras=%s duration=%ss logs=%s\n' "${#ids[@]}" "$duration" "$log_dir"
 while ((stopping==0)); do
     elapsed=$((SECONDS-started))
+    for i in "${!pids[@]}"; do
+        if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+            ((stopping==0)) || break
+            reap_camera "$i" unexpected
+        fi
+    done
+    if ((stopping!=0)); then break; fi
+    if ((active_cameras==0)); then
+        printf '[RUN] All camera supervisors exited.\n' >&2
+        failed=1; break
+    fi
     if ! kill -0 "$logger_pid" 2>/dev/null; then
         printf '[RUN] Camera log reader exited early.\n' >&2
         failed=1; break
     fi
-    for i in "${!pids[@]}"; do
-        if ! kill -0 "${pids[$i]}" 2>/dev/null; then
-            printf '[RUN] camera=%s exited early; inspect its log.\n' "${ids[$i]}" >&2
-            failed=1; stopping=1
-        fi
-    done
     if ((duration>0 && elapsed>=duration)); then break; fi
     if ((elapsed-last_sample>=settings[system_sample_interval_sec])); then
         if ! python3 tools/diagnostic_retention.py "$log_dir" "$run_output"; then
+            ((stopping==0)) || break
             printf '[RUN] Diagnostic storage check failed, retrying at next sample.\n' >&2
             touch -- "$log_dir/.low_space" || true
         fi
+        ((stopping==0)) || break
         sample_system "$elapsed"
         last_sample=$elapsed
     fi
+    ((stopping==0)) || break
     if ((elapsed-last_status>=settings[status_interval_sec])); then
         live=0
         if [[ -f $runtime_dir/count ]]; then read -r live < "$runtime_dir/count"; fi
-        printf '[RUN] elapsed=%ss cameras_with_recent_frames=%s/%s\n' "$elapsed" "$live" "${#ids[@]}"
+        printf '[RUN] elapsed=%ss cameras_with_recent_frames=%s/%s active_supervisors=%s failed_cameras=%s\n' \
+            "$elapsed" "$live" "${#ids[@]}" "$active_cameras" "$failed_cameras"
         last_status=$elapsed
     fi
     if ((elapsed>=settings[affinity_snapshot_after_sec] && snapshot_done==0)); then
@@ -215,9 +258,10 @@ while ((stopping==0)); do
     sleep "$poll_seconds" || true
 done
 printf '[RUN] stopping cameras and finalizing clips...\n'
+stop_cameras
 sample_system "$((SECONDS-started))"
 cleanup
 bash tools/collect.sh "$log_dir" "$run_output" "$evidence" || failed=1
-python3 tools/diagnostic_retention.py "$log_dir" "$run_output"
-printf '[RUN] finished; process_failures=%s\n' "$failed"
+python3 tools/diagnostic_retention.py "$log_dir" "$run_output" || failed=1
+printf '[RUN] finished; process_failures=%s failed_cameras=%s\n' "$failed" "$failed_cameras"
 exit "$failed"

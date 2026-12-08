@@ -74,6 +74,13 @@ nhận clip hoàn chỉnh. `SEND FAILED` ghi lỗi truyền/hết bộ đệm; l
 worker phân tích kết thúc. Sự kiện tiếp theo mở kết nối mới, không replay toàn bộ
 sự kiện lỗi. Log/CSV vẫn ghi trên Firefly; không tạo clip hoặc video tạm ở HTTP mode.
 
+Log `[DELIVERY]` gắn camera, session và ID vào từng kết quả. Tìm `delivery_events.csv`
+trong thư mục log của phiên sau khi dừng để xem `ready` (Optiplex trả HTTP 201),
+`failed` (lỗi hoặc clip bị bỏ ở Firefly) và `unconfirmed` (chưa có kết quả xác nhận).
+Nếu Firefly đã gửi xong dữ liệu nhưng không nhận ACK, hãy đối chiếu camera, session
+và ID với log `[READY]` trên Optiplex. Tổng trong `run_health.txt` tính trên các đoạn
+log còn lưu của phiên.
+
 Khi writer lỗi, xem `[SEND DIAG]` để phân biệt upload, muxer, appsrc và giới hạn
 byte; log có số byte đang chờ trong từng lớp. `[SEND DETAIL]` giữ chi tiết lỗi
 gốc sau cleanup. Lỗi curl có thêm cổng TCP phía client, thời gian kết nối và số
@@ -180,10 +187,11 @@ nhận có thể để lại thư mục `.part`; chúng không được coi là 
   dành thời gian để worker hoàn tất cả muxer và upload. Không đảm bảo giao đủ khi mạng
   mất lâu; không có file trên Firefly để replay. Quá tải làm rơi sự kiện và có log.
   Khi queue thiếu packet/Stop, các sự kiện tồn đọng tới ID lỗi cũng bị bỏ để phục
-  hồi nhanh; log có `discard_pending_through`. Khi shutdown, backlog vượt thời
+  hồi nhanh; báo cáo đánh dấu các clip đó với lý do `backlog_discarded`. Khi shutdown, backlog vượt thời
   gian còn lại cũng bị bỏ, không chờ vô hạn.
   Clip lớn/remux chậm có thể cần tăng timeout cùng deadline shutdown; trường hợp
-  receiver đã commit nhưng ACK tới muộn vẫn có thể được Firefly ghi là lỗi.
+  Firefly đã chuyển hết dữ liệu cho bộ gửi HTTP nhưng chưa nhận ACK được ghi
+  là `unconfirmed` để đối chiếu với receiver.
 - Bộ nhận mặc định tối đa 16 kết nối đồng thời, 512 MiB/sự kiện, 3600 giây/upload,
   idle timeout 15 giây. Chỉnh bằng tham số `server.py --help` khi cần.
   Gói evidence trên Firefly không chứa clip ở HTTP mode; cần lấy riêng video và

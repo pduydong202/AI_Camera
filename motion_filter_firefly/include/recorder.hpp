@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,8 +42,11 @@ class AsyncClipWriter {
     std::string errorMessage() const;
     std::uint64_t sentEvents() const { return sentEvents_.load(); }
     std::uint64_t lostEvents() const { return lostEvents_.load(); }
+    std::uint64_t unconfirmedEvents() const { return unconfirmedEvents_.load(); }
 
   private:
+    friend class EncodedRecorder;
+    enum class DeliveryStatus { Ready, Failed, Unconfirmed };
     enum class MessageType { Start, Packet, Stop };
 
     struct Message {
@@ -55,7 +59,11 @@ class AsyncClipWriter {
     };
 
     bool enqueue(Message msg);
-    void dropEvent(std::uint64_t eventId, const char* reason);
+    bool registerDelivery(std::uint64_t eventId);
+    bool beginDeliveryCompletion(std::uint64_t eventId);
+    void finishDelivery(std::uint64_t eventId, DeliveryStatus status, const char* reason);
+    void logTerminalDelivery(std::uint64_t eventId, DeliveryStatus status, const char* reason);
+    void dropEvent(std::uint64_t eventId, const char* reason, bool completing = false);
 
     void run();
     bool openSession(const Message& msg);
@@ -83,8 +91,12 @@ class AsyncClipWriter {
     std::unique_ptr<HttpUpload> upload_;
     bool httpSessionFailed_ = false;
     std::string sessionError_;
+    const char* sessionFailureReason_ = nullptr;
     std::atomic<std::size_t> queuedBytes_{0};
-    std::atomic<std::uint64_t> abortedThrough_{0}, sentEvents_{0}, lostEvents_{0};
+    std::mutex deliveryMutex_;
+    std::set<std::uint64_t> pendingDeliveries_;
+    std::uint64_t lastRegisteredEventId_ = 0, completingDeliveryId_ = 0;
+    std::atomic<std::uint64_t> abortedThrough_{0}, sentEvents_{0}, lostEvents_{0}, unconfirmedEvents_{0};
     std::atomic<std::int64_t> shutdownDeadlineNs_{0};
 };
 

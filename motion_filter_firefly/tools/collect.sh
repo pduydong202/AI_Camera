@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+exec </dev/null
+shopt -s nullglob
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 log_dir=${1:?log directory required}
 run_output=${2:?run output directory required}
@@ -10,8 +12,9 @@ declare -A settings=()
 while IFS=$'\t' read -r key value; do settings[$key]=$value; done < "$log_dir/runtime_settings.tsv"
 warmup=${settings[startup_warmup_sec]}
 bash tools/summarize.sh "$log_dir" "$warmup" | tee "$log_dir/summary.txt"
-if [[ -f $log_dir/system_cpu_ticks.csv ]]; then
-    retained_segments "$log_dir/system_cpu_ticks.csv"
+: > "$log_dir/system_summary.txt"
+retained_segments "$log_dir/system_cpu_ticks.csv"
+if ((${#segments[@]})); then
     awk -F, 'FNR>1 {
         if (!seen++) first_elapsed=$1; last_elapsed=$1;
         cpu=$2; total=0; for(i=3;i<=10;++i) total+=$i
@@ -25,8 +28,10 @@ if [[ -f $log_dir/system_cpu_ticks.csv ]]; then
                 100*(ticks-(last_idle[cpu]-idle[cpu])-(last_io[cpu]-io[cpu]))/ticks,
                 100*(last_io[cpu]-io[cpu])/ticks
         }
-    }' "${segments[@]}" | sort -V > "$log_dir/system_summary.txt"
-    retained_segments "$log_dir/system_metrics.csv"
+    }' "${segments[@]}" | sort -V >> "$log_dir/system_summary.txt"
+fi
+retained_segments "$log_dir/system_metrics.csv"
+if ((${#segments[@]})); then
     awk -F, 'FNR>1 {
         if(!($2 in lo)||$3<lo[$2])lo[$2]=$3
         if(!($2 in hi)||$3>hi[$2])hi[$2]=$3
@@ -59,8 +64,13 @@ while IFS= read -r -d '' path; do ((partial_count+=1)); printf '%s\n' "${path#"$
 
 {
     printf 'clips=%s partial_clips=%s media_check_failures=%s\n' "$clip_count" "$partial_count" "$probe_failures"
-    for log in "$log_dir"/cameras/*.log; do
+    declare -A seen_logs=()
+    for segment in "$log_dir"/cameras/*.log{,.[123]}; do
+        log=${segment%.log*}.log
+        [[ ! ${seen_logs[$log]+listed} ]] || continue
+        seen_logs[$log]=1
         retained_segments "$log"
+        ((${#segments[@]})) || continue
         awk -v camera="${log##*/}" '
             /\[WATCH\] start / {attempts++}
             /\[WATCH\] first_frame / {sessions++}
@@ -71,9 +81,15 @@ while IFS= read -r -d '' path; do ((partial_count+=1)); printf '%s\n' "${path#"$
         ' "${segments[@]}"
     done
 } | tee "$log_dir/run_health.txt"
-if [[ -f $log_dir/process_memory.csv ]]; then
+retained_segments "$log_dir/process_memory.csv"
+if ((${#segments[@]})); then
     python3 tools/summarize_rss.py "$log_dir" | tee -a "$log_dir/run_health.txt"
 fi
+delivery_args=("$log_dir")
+if [[ ${settings[record_enabled]:-0} == 1 && ${settings[record_destination]:-file} == http ]]; then
+    delivery_args+=("$run_output")
+fi
+python3 -B tools/summarize_delivery.py "${delivery_args[@]}" | tee -a "$log_dir/run_health.txt"
 if ((evidence)); then
     archive_room=$(python3 tools/diagnostic_retention.py --archive-room "$log_dir" "$run_output")
     python3 tools/pack_evidence.py "$log_dir" "$run_output" "${settings[evidence_sample_clip_count]}" \

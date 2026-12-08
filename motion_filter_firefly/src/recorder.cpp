@@ -65,19 +65,30 @@ void AsyncClipWriter::start() {
 }
 
 void AsyncClipWriter::close() {
-    if (!started_)
-        return;
-    if (cfg_.recordDestination == "http")
-        shutdownDeadlineNs_ = writerNowNs() + static_cast<std::int64_t>(
-            std::max(1.0, cfg_.rtspShutdownTimeoutSec - 2.0) * 1e9);
-    queue_.close();
-    if (thread_.joinable())
-        thread_.join();
-    started_ = false;
+    if (started_) {
+        if (cfg_.recordDestination == "http")
+            shutdownDeadlineNs_ = writerNowNs() + static_cast<std::int64_t>(
+                std::max(1.0, cfg_.rtspShutdownTimeoutSec - 2.0) * 1e9);
+        queue_.close();
+        if (thread_.joinable())
+            thread_.join();
+        started_ = false;
+    }
+    std::lock_guard<std::mutex> lock(deliveryMutex_);
+    for (auto eventId : pendingDeliveries_)
+        logTerminalDelivery(eventId, DeliveryStatus::Failed, "session_abort");
+    pendingDeliveries_.clear();
+    completingDeliveryId_ = 0;
 }
 
 bool AsyncClipWriter::beginClip(std::uint64_t eventId, const std::string& codec,
                                 const std::vector<std::shared_ptr<EncodedPacket>>& preRoll) {
+    if (!registerDelivery(eventId))
+        return false;
+    if (cfg_.recordDestination == "http" && preRoll.empty()) {
+        finishDelivery(eventId, DeliveryStatus::Failed, "no_keyframe");
+        return false;
+    }
     Message m;
     m.type = MessageType::Start;
     m.eventId = eventId;
@@ -104,28 +115,81 @@ bool AsyncClipWriter::endClip(std::uint64_t eventId) {
     return enqueue(std::move(m));
 }
 
-void AsyncClipWriter::dropEvent(std::uint64_t eventId, const char* reason) {
-    // A missing packet/Stop invalidates the queued prefix too. Discard pending
-    // events through this ID to recover promptly instead of replaying stale data.
-    auto previous = abortedThrough_.load();
-    while (previous < eventId) {
-        if (abortedThrough_.compare_exchange_weak(previous, eventId)) {
-            ++lostEvents_;
-            LogLine(std::cerr) << "[SEND FAILED] event=" << eventId << " reason=" << reason
-                               << " discard_pending_through=" << eventId << " replay_available=0\n";
-            break;
+bool AsyncClipWriter::registerDelivery(std::uint64_t eventId) {
+    if (cfg_.recordDestination != "http") return true;
+    std::lock_guard<std::mutex> lock(deliveryMutex_);
+    // Event IDs are monotonic within a worker session. This also prevents a
+    // duplicate Start from re-registering a terminal ID without storing history.
+    if (eventId <= lastRegisteredEventId_)
+        return pendingDeliveries_.count(eventId) != 0;
+    pendingDeliveries_.insert(eventId);
+    lastRegisteredEventId_ = eventId;
+    LogLine(std::cout) << "[DELIVERY] camera=" << cfg_.recordCameraId
+                       << " session=" << cfg_.recordSessionId << " event=" << eventId
+                       << " status=pending reason=detected\n";
+    return true;
+}
+
+bool AsyncClipWriter::beginDeliveryCompletion(std::uint64_t eventId) {
+    std::lock_guard<std::mutex> lock(deliveryMutex_);
+    if (eventId <= abortedThrough_.load()) return false;
+    // Once muxer EOS starts, a later event's backlog drop cannot determine
+    // whether this event will receive an acknowledgement. Let the upload settle it.
+    completingDeliveryId_ = eventId;
+    return true;
+}
+
+void AsyncClipWriter::logTerminalDelivery(std::uint64_t eventId, DeliveryStatus status,
+                                          const char* reason) {
+    const char* label = status == DeliveryStatus::Ready ? "ready" :
+                        status == DeliveryStatus::Failed ? "failed" : "unconfirmed";
+    LogLine(std::cout) << "[DELIVERY] camera=" << cfg_.recordCameraId
+                       << " session=" << cfg_.recordSessionId << " event=" << eventId
+                       << " status=" << label << " reason=" << reason << '\n';
+    if (status == DeliveryStatus::Ready) {
+        ++sentEvents_;
+        LogLine(std::cout) << "[SEND READY] event=" << eventId << " confirmed_by_server=1\n";
+    } else {
+        if (status == DeliveryStatus::Unconfirmed) ++unconfirmedEvents_;
+        ++lostEvents_;
+        LogLine(std::cerr) << (status == DeliveryStatus::Unconfirmed ? "[SEND UNCONFIRMED]" : "[SEND FAILED]")
+                           << " event=" << eventId << " reason=" << reason << " replay_available=0\n";
+    }
+}
+
+void AsyncClipWriter::finishDelivery(std::uint64_t eventId, DeliveryStatus status, const char* reason) {
+    std::lock_guard<std::mutex> lock(deliveryMutex_);
+    if (completingDeliveryId_ == eventId) completingDeliveryId_ = 0;
+    if (pendingDeliveries_.erase(eventId)) logTerminalDelivery(eventId, status, reason);
+}
+
+void AsyncClipWriter::dropEvent(std::uint64_t eventId, const char* reason, bool completing) {
+    // Keep the existing bounded-backlog policy, and account for every discarded ID.
+    std::lock_guard<std::mutex> lock(deliveryMutex_);
+    if (completing && pendingDeliveries_.count(eventId)) completingDeliveryId_ = eventId;
+    abortedThrough_.store(std::max(abortedThrough_.load(), eventId));
+    for (auto it = pendingDeliveries_.begin(); it != pendingDeliveries_.end() && *it <= eventId;) {
+        const auto id = *it;
+        if (id == completingDeliveryId_) {
+            ++it;
+            continue;
         }
+        it = pendingDeliveries_.erase(it);
+        logTerminalDelivery(id, DeliveryStatus::Failed, id == eventId ? reason : "backlog_discarded");
     }
 }
 
 bool AsyncClipWriter::enqueue(Message m) {
     if (cfg_.recordDestination != "http") return queue_.push(std::move(m));
-    if (m.eventId <= abortedThrough_.load()) return false;
+    if (m.eventId <= abortedThrough_.load()) {
+        dropEvent(m.eventId, "backlog_discarded");
+        return false;
+    }
     const auto limit = static_cast<std::size_t>(cfg_.writerQueueMaxMiB) * 1024U * 1024U;
     auto current = queuedBytes_.load();
     do {
         if (m.bytes > limit || current > limit - m.bytes) {
-            dropEvent(m.eventId, "packet byte budget exceeded");
+            dropEvent(m.eventId, "writer_queue_bytes");
             return false;
         }
     } while (!queuedBytes_.compare_exchange_weak(current, current + m.bytes));
@@ -133,7 +197,7 @@ bool AsyncClipWriter::enqueue(Message m) {
     const auto event = m.eventId;
     if (queue_.tryPush(std::move(m))) return true;
     queuedBytes_.fetch_sub(bytes);
-    dropEvent(event, "packet queue full or closed");
+    dropEvent(event, "writer_queue_full_or_closed");
     return false;
 }
 
@@ -172,7 +236,7 @@ void AsyncClipWriter::run() {
                 if (http && shutdownDeadlineNs_ != 0 &&
                     writerNowNs() + static_cast<std::int64_t>(
                         (cfg_.writerEosTimeoutSec + cfg_.httpTimeoutSec + 1) * 1e9) >= shutdownDeadlineNs_) {
-                    dropEvent(m.eventId, "shutdown budget exhausted; backlog discarded");
+                    dropEvent(m.eventId, "shutdown_deadline");
                     break;
                 }
                 if (pipeline_ != nullptr)
@@ -183,7 +247,7 @@ void AsyncClipWriter::run() {
                     for (const auto& p : m.preRoll) {
                         if (!writePacket(p)) {
                             if (http) {
-                                dropEvent(m.eventId, sessionError_.c_str());
+                                dropEvent(m.eventId, sessionFailureReason_, true);
                                 httpSessionFailed_ = true;
                                 closeSession();
                             } else fail("Cannot write pre-roll packet");
@@ -191,7 +255,7 @@ void AsyncClipWriter::run() {
                         }
                     }
                 } else if (!m.preRoll.empty()) {
-                    if (http) dropEvent(m.eventId, "cannot open HTTP event writer");
+                    if (http) dropEvent(m.eventId, "writer_open");
                     else fail("Cannot open encoded clip writer");
                 }
                 break;
@@ -200,7 +264,7 @@ void AsyncClipWriter::run() {
                 if (pipeline_ != nullptr && m.eventId == activeEventId_) {
                     if (!writePacket(m.packet)) {
                         if (http) {
-                            dropEvent(m.eventId, sessionError_.c_str());
+                            dropEvent(m.eventId, sessionFailureReason_, true);
                             httpSessionFailed_ = true;
                             closeSession();
                         } else fail("Cannot write encoded packet");
@@ -223,8 +287,13 @@ void AsyncClipWriter::run() {
         fail("Unknown encoded writer exception");
     }
     try {
-        if (pipeline_ != nullptr)
+        if (pipeline_ != nullptr) {
+            if (cfg_.recordDestination == "http") {
+                sessionFailureReason_ = "session_abort";
+                httpSessionFailed_ = true;
+            }
             closeSession();
+        }
     } catch (const std::exception& e) {
         fail(e.what());
     }
@@ -338,6 +407,7 @@ bool AsyncClipWriter::openSession(const Message& msg) {
     bus_ = bus;
     httpSessionFailed_ = false;
     sessionError_.clear();
+    sessionFailureReason_ = nullptr;
     finalPath_ = filePath;
     partialPath_ = filePath + ".part";
 
@@ -349,6 +419,7 @@ bool AsyncClipWriter::openSession(const Message& msg) {
 
 bool AsyncClipWriter::rejectPacket(const char* stage, const std::string& reason,
                                    std::size_t packetBytes) {
+    sessionFailureReason_ = stage;
     sessionError_ = std::string(stage) + ": " + reason;
     LogLine(std::cerr) << "[SEND DIAG] event=" << activeEventId_ << " stage=" << stage
         << " reason=" << reason << " packet_bytes=" << packetBytes
@@ -416,7 +487,7 @@ void AsyncClipWriter::closeSession() {
 
     const bool http = cfg_.recordDestination == "http";
     const auto eventId = activeEventId_;
-    if (http && (httpSessionFailed_ || eventId <= abortedThrough_.load())) {
+    if (http && (httpSessionFailed_ || !beginDeliveryCompletion(eventId))) {
         upload_->cancel();
         httpSessionFailed_ = true;
     }
@@ -441,6 +512,7 @@ void AsyncClipWriter::closeSession() {
                                << "\n";
             if (http && sessionError_.empty())
                 sessionError_ = std::string("muxer: ") + (err ? err->message : "unknown");
+            if (!sessionFailureReason_) sessionFailureReason_ = "muxer";
             if (!http) fail(std::string("Encoded writer: ") + (err ? err->message : "unknown"));
             if (err)
                 g_error_free(err);
@@ -452,6 +524,7 @@ void AsyncClipWriter::closeSession() {
     } else if (!httpSessionFailed_) {
         LogLine(std::cerr) << "[REC] writer EOS timeout for event=" << activeEventId_ << "\n";
         sessionError_ = "muxer: EOS timeout";
+        sessionFailureReason_ = "muxer_eos_timeout";
         if (!http) fail("Encoded writer EOS timeout");
     } else {
         LogLine(std::cout) << "[REC] writer aborted event=" << activeEventId_ << " eos_wait_skipped=1\n";
@@ -463,26 +536,36 @@ void AsyncClipWriter::closeSession() {
     gst_object_unref(static_cast<GstBus*>(bus_));
     gst_object_unref(static_cast<GstElement*>(appsrc_));
     gst_object_unref(static_cast<GstElement*>(pipeline_));
+    pipeline_ = nullptr;
+    appsrc_ = nullptr;
+    bus_ = nullptr;
 
     if (http) {
         if (!complete || httpSessionFailed_) upload_->cancel();
         const double wait = shutdownDeadlineNs_ != 0
             ? std::max(0.0, (shutdownDeadlineNs_ - writerNowNs()) / 1e9) : -1;
-        if (upload_->finish(wait) && complete && !httpSessionFailed_) {
-            ++sentEvents_;
-            LogLine(std::cout) << "[SEND READY] event=" << eventId << " confirmed_by_server=1\n";
+        const auto result = upload_->finish(wait);
+        if (result == HttpUpload::Completion::Acknowledged && complete && !httpSessionFailed_) {
+            finishDelivery(eventId, DeliveryStatus::Ready, "receiver_201");
         } else {
             const auto reason = sessionError_.empty() ? upload_->error()
                 : sessionError_ + " upload=" + upload_->error();
             LogLine(std::cerr) << "[SEND DETAIL] event=" << eventId << " reason=" << reason << '\n';
-            dropEvent(eventId, reason.c_str());
+            if (result == HttpUpload::Completion::Conflict) {
+                finishDelivery(eventId, DeliveryStatus::Unconfirmed, "receiver_conflict");
+            } else if (complete && !httpSessionFailed_ && result == HttpUpload::Completion::Unconfirmed) {
+                finishDelivery(eventId, DeliveryStatus::Unconfirmed, "receiver_ack_missing");
+            } else {
+                const char* cause = result == HttpUpload::Completion::Rejected ? "http_rejected" :
+                                    sessionFailureReason_ ? sessionFailureReason_ :
+                                    !complete ? "muxer_incomplete" : "http_transfer";
+                finishDelivery(eventId, DeliveryStatus::Failed, cause);
+            }
+            dropEvent(eventId, "backlog_discarded");
         }
         upload_.reset();
     }
 
-    pipeline_ = nullptr;
-    appsrc_ = nullptr;
-    bus_ = nullptr;
     activeEventId_ = 0;
     baseTimeNs_ = 0;
     lastPtsNs_ = -1;
@@ -581,13 +664,19 @@ void EncodedRecorder::startEvent(std::uint64_t eventId, std::int64_t eventStartP
         return;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (active_)
+    if (!writer_.registerDelivery(eventId))
         return;
+    if (active_) {
+        if (eventId != activeEventId_)
+            writer_.finishDelivery(eventId, AsyncClipWriter::DeliveryStatus::Failed, "recording_overlap");
+        return;
+    }
 
     const auto preRoll = selectPreRollLocked(eventStartPtsNs);
     if (preRoll.empty()) {
         LogLine(std::cerr) << "[REC] no keyframe in ring for event=" << eventId
                            << "; recording skipped\n";
+        writer_.finishDelivery(eventId, AsyncClipWriter::DeliveryStatus::Failed, "no_keyframe");
         return;
     }
 

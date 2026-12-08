@@ -168,6 +168,7 @@ void HttpUpload::run() noexcept {
         curl_easy_getinfo(h, CURLINFO_SIZE_UPLOAD_T, &uploadedBytes);
         long status = 0;
         curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+        responseCode_ = status;
         auto detail = responseBody_;
         if (!token_.empty()) {
             std::size_t pos = 0;
@@ -181,9 +182,9 @@ void HttpUpload::run() noexcept {
         detail.resize(std::min<std::size_t>(detail.size(), 2048));
         const std::string response = "HTTP " + std::to_string(status) +
             (detail.empty() ? "" : " receiver=" + detail);
-        if (status >= 300)
+        if (status >= 300) {
             fail(response);
-        else if (result != CURLE_OK)
+        } else if (result != CURLE_OK)
             fail(std::string("HTTP transfer failed: ") + curl_easy_strerror(result) +
                  " detail=" + errorBuffer + " curl_code=" + std::to_string(static_cast<int>(result)) +
                  " local_port=" + std::to_string(localPort) +
@@ -197,7 +198,8 @@ void HttpUpload::run() noexcept {
             if (!consumedEof_) {
                 error_ = "receiver replied before complete upload";
                 failed_ = true;
-            }
+            } else
+                acknowledged_ = true;
         }
     } catch (const std::exception& e) {
         fail(e.what());
@@ -209,7 +211,7 @@ void HttpUpload::run() noexcept {
     changed_.notify_all();
 }
 
-bool HttpUpload::finish(double waitSec) {
+HttpUpload::Completion HttpUpload::finish(double waitSec) {
     {
         std::unique_lock<std::mutex> lock(mutex_);
         eof_ = true;
@@ -221,5 +223,10 @@ bool HttpUpload::finish(double waitSec) {
         }
     }
     if (thread_.joinable()) thread_.join();
-    return !failed_;
+    if (acknowledged_) return Completion::Acknowledged;
+    if (responseCode_ == 409) return Completion::Conflict;
+    if (responseCode_ >= 300) return Completion::Rejected;
+    // EOF means libcurl consumed the body. A disconnect here does not establish
+    // whether the receiver committed the clip before losing its response.
+    return consumedEof_ ? Completion::Unconfirmed : Completion::Incomplete;
 }

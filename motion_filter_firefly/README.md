@@ -350,6 +350,8 @@ Thư mục `logs/` lưu thông tin phục vụ chẩn đoán:
 
 `cameras_with_recent_frames=8/8` đếm những camera vừa xử lý frame trong khoảng `rtsp_stall_timeout_sec`, kể cả khi tắt PERF. Mặc định launcher ghi thống kê camera mỗi 30 giây và lấy mẫu hệ thống mỗi 60 giây.
 
+Ở chế độ HTTP, `delivery_events.csv` ghi kết quả từng event theo camera, session và ID. `run_health.txt` tổng hợp số clip đã được xác nhận, thất bại hoặc còn thiếu xác nhận từ phần log được giữ lại.
+
 Trong một phiên chạy bằng `run.sh`, mỗi log camera, luồng số liệu hệ thống, bảng `events.csv` và `frame_stats.csv` (nếu bật) giữ tối đa bốn file 4 MiB. File hiện tại dùng tên gốc, ba đoạn cũ có đuôi `.1`, `.2`, `.3` theo thứ tự từ mới đến cũ. Báo cáo lúc dừng tổng hợp phần dữ liệu còn lưu.
 
 Launcher kiểm tra dung lượng lúc khởi động, theo chu kỳ lấy mẫu hệ thống và sau khi thu thập. Dữ liệu chẩn đoán đã đóng của các phiên do phiên bản này quản lý được giữ tối đa 7 ngày. Khi vượt ngân sách 512 MiB hoặc dung lượng trống xuống dưới 5 GiB, launcher dọn phần đã đóng theo thứ tự cũ nhất trước. Nếu vẫn thiếu chỗ, launcher giảm ghi thống kê định kỳ và ưu tiên log lỗi, sự kiện. Tổng dung lượng có thể vượt ngân sách giữa hai lần kiểm tra. Clip gốc và log của các phiên trước khi nâng cấp có chính sách lưu trữ riêng.
@@ -378,6 +380,8 @@ Supervisor thực hiện:
 - Khởi động lại worker theo cấu hình watchdog và backoff.
 
 Khi reconnect, hệ thống tạo session mới và khởi tạo lại trạng thái thuật toán.
+
+Nếu supervisor của một camera thoát hẳn, các camera còn hoạt động tiếp tục chạy. `exits.txt` ghi mã thoát từng camera. Launcher kết thúc với mã lỗi nếu phiên có camera thoát sớm và dừng phiên nếu mọi camera đã thoát.
 
 Nhấn `Ctrl+C` để thực hiện quy trình dừng và hoàn tất clip.
 

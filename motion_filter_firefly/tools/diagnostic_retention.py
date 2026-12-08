@@ -19,7 +19,7 @@ CSV = re.compile(r"(?:events|frame_stats)\.csv(?:\.[123])?")
 SEGMENT = re.compile(r".+\.[123]")
 RUN_FILES = set("""
     .low_space binary_sha256.txt camera_inventory.tsv clip_inventory.csv clip_probe_errors.txt
-    config.yaml date.txt exits.txt mpp_plugin.txt partial_clips.txt run_health.txt run.txt
+    config.yaml date.txt delivery_events.csv exits.txt mpp_plugin.txt partial_clips.txt run_health.txt run.txt
     runtime_settings.tsv script_sha256.txt source_sha256.txt summary.txt supervisors.tsv
     system_summary.txt thermal_types.txt thread_affinity.txt worker_memory_summary.csv
 """.split())
