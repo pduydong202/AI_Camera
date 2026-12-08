@@ -45,10 +45,18 @@ int main(int argc, char** argv) {
         }
         if (std::string(argv[1]).find("/fatal") != std::string::npos)
             return 2;
+        const auto settings = loadConfig(argv[2]);
+        const bool stall = std::string(argv[1]).find("/stall") != std::string::npos;
         unsigned tick = 0;
         while (!stopped) {
             ++tick;
-            std::cout
+            if (!stall || tick < 5) {
+                const auto now = std::chrono::steady_clock::now().time_since_epoch();
+                std::cout << "[FRAME_HEARTBEAT] monotonic_ms="
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(now).count()
+                          << '\n' << std::flush;
+            }
+            if (settings.perfStatsEnabled) std::cout
                 << "[PERF] wall_sec=" << tick * .1
                 << " dt_sec=0.1 frames=2 analysis_fps=20 decode_fps=20 pull_fps=20 sample_skips=0 "
                    "wait_ms=1 map_ms=1 rga_ms=1 process_ms=1 event_ms=0 cpu_pct=1\n"

@@ -8,6 +8,7 @@ env_file=${MOTION_ENV_FILE:-$project_dir/.env}
 duration=0
 replicas=0
 dry_run=0
+evidence=0
 while (($#)); do
     case "$1" in
         --seconds|--replicas)
@@ -18,7 +19,8 @@ while (($#)); do
             fi
             shift 2 ;;
         --dry-run) dry_run=1; shift ;;
-        *) printf 'Usage: bash run.sh [--seconds N] [--replicas N] [--dry-run]\n' >&2; exit 1 ;;
+        --evidence) evidence=1; shift ;;
+        *) printf 'Usage: bash run.sh [--seconds N] [--replicas N] [--dry-run] [--evidence]\n' >&2; exit 1 ;;
     esac
 done
 [[ -x $binary && -f $config_file && -f $env_file ]] || { printf 'Run bash build.sh first; check config.yaml and .env.\n' >&2; exit 1; }
@@ -101,12 +103,14 @@ tag="$(date +%Y%m%dT%H%M%S)_pid$$"
 log_dir="$project_dir/logs/$tag"
 run_output="$base_output/$tag"
 mkdir -p "$log_dir/cameras" "$run_output"
+python3 tools/diagnostic_retention.py "$log_dir" "$run_output"
 cp -- "$config_file" "$log_dir/config.yaml"
 printf '%s\n' "$runtime_settings" > "$log_dir/runtime_settings.tsv"
 printf '%s\n' "$inventory" > "$log_dir/camera_inventory.tsv"
 printf 'run_id=%s\ncameras=%s\nseconds=%s\n' "$tag" "${#ids[@]}" "$duration" > "$log_dir/run.txt"
 sha256sum src/*.cpp include/*.hpp > "$log_dir/source_sha256.txt"
-sha256sum run.sh tools/system_snapshot.sh tools/collect.sh tools/summarize.sh > "$log_dir/script_sha256.txt"
+sha256sum run.sh tools/{system_snapshot,collect,summarize,log_segments}.sh \
+    tools/{camera_logs,diagnostic_retention,summarize_rss,pack_evidence}.py > "$log_dir/script_sha256.txt"
 sha256sum -- "$binary" > "$log_dir/binary_sha256.txt"
 date -Ins > "$log_dir/date.txt"
 if command -v gst-inspect-1.0 >/dev/null; then
@@ -114,13 +118,14 @@ if command -v gst-inspect-1.0 >/dev/null; then
     plugin_file=$(awk '$1=="Filename" {print $2;exit}' "$log_dir/mpp_plugin.txt")
     if [[ -f $plugin_file ]]; then
         mkdir -p "$log_dir/decoder_stack"
-        cp -- "$plugin_file" "$log_dir/decoder_stack/"
         sha256sum -- "$plugin_file" > "$log_dir/decoder_stack/plugin_sha256.txt"
         ldd "$plugin_file" > "$log_dir/decoder_stack/ldd.txt" 2>&1 || true
     fi
 fi
 
 declare -a pids=()
+runtime_dir=$(mktemp -d)
+logger_pid=
 stopping=0
 cleaned=0
 failed=0
@@ -135,14 +140,31 @@ cleanup() {
         printf 'camera=%s supervisor_pid=%s exit=%s\n' "${ids[$i]}" "${pids[$i]}" "$status" >> "$log_dir/exits.txt"
         if ((status!=0)); then failed=1; fi
     done
+    if [[ -n $logger_pid ]]; then
+        # Writers have exited. Flush any queued bytes, including partial lines.
+        touch -- "$runtime_dir/stopped"
+        wait "$logger_pid" || failed=1
+    fi
+    rm -f -- "$runtime_dir"/*.fifo "$runtime_dir/count" "$runtime_dir/count.tmp" "$runtime_dir/stopped"
+    rmdir -- "$runtime_dir"
+}
+sample_system() {
+    if [[ ! -e $log_dir/.low_space ]]; then
+        bash tools/system_snapshot.sh "$log_dir" "$1" "${pids[@]}" ||
+            printf '[RUN] Could not complete system snapshot at %ss.\n' "$1" >&2
+    fi
 }
 trap on_signal INT TERM
 trap cleanup EXIT
+for id in "${ids[@]}"; do mkfifo -- "$runtime_dir/$id.fifo"; done
+python3 tools/camera_logs.py "$log_dir" "$runtime_dir" "${settings[rtsp_stall_timeout_sec]}" "${ids[@]}" 9>&- &
+logger_pid=$!
 for i in "${!ids[@]}"; do
-    MOTION_RUN_ID="$tag" MOTION_LAUNCHER_PID="$$" \
+    MOTION_RUN_ID="$tag" MOTION_LAUNCHER_PID="$$" MOTION_LOG_DIR="$log_dir" \
         stdbuf -oL -eL "$binary" "${urls[$i]}" "$config_file" "${ids[$i]}" "${codecs[$i]}" "${gops[$i]}" \
-        > "$log_dir/cameras/${ids[$i]}.log" 2>&1 &
+        > "$runtime_dir/${ids[$i]}.fifo" 2>&1 9>&- &
     pids+=("$!")
+    printf '%s\t%s\n' "$!" "${ids[$i]}" >> "$log_dir/supervisors.tsv"
 done
 started=$SECONDS
 last_status=-${settings[status_interval_sec]}
@@ -151,6 +173,10 @@ snapshot_done=0
 printf '[RUN] cameras=%s duration=%ss logs=%s\n' "${#ids[@]}" "$duration" "$log_dir"
 while ((stopping==0)); do
     elapsed=$((SECONDS-started))
+    if ! kill -0 "$logger_pid" 2>/dev/null; then
+        printf '[RUN] Camera log reader exited early.\n' >&2
+        failed=1; break
+    fi
     for i in "${!pids[@]}"; do
         if ! kill -0 "${pids[$i]}" 2>/dev/null; then
             printf '[RUN] camera=%s exited early; inspect its log.\n' "${ids[$i]}" >&2
@@ -159,13 +185,17 @@ while ((stopping==0)); do
     done
     if ((duration>0 && elapsed>=duration)); then break; fi
     if ((elapsed-last_sample>=settings[system_sample_interval_sec])); then
-        bash tools/system_snapshot.sh "$log_dir" "$elapsed" "${pids[@]}"
+        if ! python3 tools/diagnostic_retention.py "$log_dir" "$run_output"; then
+            printf '[RUN] Diagnostic storage check failed, retrying at next sample.\n' >&2
+            touch -- "$log_dir/.low_space" || true
+        fi
+        sample_system "$elapsed"
         last_sample=$elapsed
     fi
     if ((elapsed-last_status>=settings[status_interval_sec])); then
         live=0
-        for id in "${ids[@]}"; do if grep -q '\[PERF\]' "$log_dir/cameras/$id.log"; then ((live+=1)); fi; done
-        printf '[RUN] elapsed=%ss cameras_with_perf=%s/%s\n' "$elapsed" "$live" "${#ids[@]}"
+        if [[ -f $runtime_dir/count ]]; then read -r live < "$runtime_dir/count"; fi
+        printf '[RUN] elapsed=%ss cameras_with_recent_frames=%s/%s\n' "$elapsed" "$live" "${#ids[@]}"
         last_status=$elapsed
     fi
     if ((elapsed>=settings[affinity_snapshot_after_sec] && snapshot_done==0)); then
@@ -185,8 +215,9 @@ while ((stopping==0)); do
     sleep "$poll_seconds" || true
 done
 printf '[RUN] stopping cameras and finalizing clips...\n'
-bash tools/system_snapshot.sh "$log_dir" "$((SECONDS-started))" "${pids[@]}"
+sample_system "$((SECONDS-started))"
 cleanup
-bash tools/collect.sh "$log_dir" "$run_output" || failed=1
+bash tools/collect.sh "$log_dir" "$run_output" "$evidence" || failed=1
+python3 tools/diagnostic_retention.py "$log_dir" "$run_output"
 printf '[RUN] finished; process_failures=%s\n' "$failed"
 exit "$failed"

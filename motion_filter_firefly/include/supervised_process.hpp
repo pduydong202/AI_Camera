@@ -11,7 +11,9 @@
 #include <cmath>
 #include <csignal>
 #include <fcntl.h>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/prctl.h>
@@ -132,6 +134,22 @@ inline void pause(int pollMs) {
     std::this_thread::sleep_for(std::chrono::milliseconds(pollMs));
 }
 
+inline std::string processStartTicks(pid_t pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    std::getline(stat, line);
+    const auto endName = line.rfind(')');
+    if (endName == std::string::npos)
+        return "unknown";
+    std::istringstream fields(line.substr(endName + 1));
+    std::string field;
+    for (unsigned index = 3; index <= 22; ++index) {
+        if (!(fields >> field))
+            return "unknown";
+    }
+    return field;
+}
+
 inline int supervise(const std::string& executable, const std::vector<std::string>& arguments,
                      const Options& options, const std::atomic<bool>& stop, std::ostream& log) {
     options.validate();
@@ -171,7 +189,8 @@ inline int supervise(const std::string& executable, const std::vector<std::strin
         auto firstFrame = started, lastFrame = started, deadline = started;
         bool seenFrame = false, stopping = false, forced = false, timedOut = false, fatal = false;
         int status = 0;
-        LogLine(log) << "[WATCH] start attempt=" << ++attempt << " worker_pid=" << pid << std::endl;
+        LogLine(log) << "[WATCH] start attempt=" << ++attempt << " worker_pid=" << pid
+                     << " start_ticks=" << processStartTicks(pid) << std::endl;
         for (;;) {
             const auto result = ::waitpid(pid, &status, WNOHANG);
             if (result == pid) {

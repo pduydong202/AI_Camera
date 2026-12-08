@@ -18,7 +18,7 @@ tương ứng. Hướng dẫn đầy đủ: [NETWORK_DELIVERY.md](NETWORK_DELIVE
 | `writer_queue_max_mib` | 32 | Trần byte packet chờ writer HTTP |
 | `http_buffer_max_mib` | 8 | Trần riêng cho appsrc và bộ đệm upload HTTP |
 | `http_fragment_ms` | 1000 | Khoảng fragment MP4; 100..10000 ms |
-| `http_timeout_sec` | 15 | Timeout mạng/hoàn tất; 1..60 giây, dài hơn fragment |
+| `http_timeout_sec` | 15 | Thời gian chờ kết nối, dữ liệu mux và xác nhận. Phạm vi 1..60 giây và dài hơn fragment. Worker cảnh báo khi thời gian chờ dưới hai lần thời lượng fragment |
 
 Các ngân sách RAM phải trong 1..1024 MiB. Tổng chờ EOS + HTTP + khoảng dự phòng
 phải nhỏ hơn deadline shutdown watchdog. HTTP mode yêu cầu tắt validation và
@@ -65,6 +65,11 @@ Nếu nguồn 1920×1080, kích thước thực tế mặc định là 854×480.
 | `event_pre_sec` | 2.0 | Mục tiêu pre-roll trước sự kiện; cần keyframe trong ring |
 | `event_post_sec` | 2.0 | Khoảng yên lặng trước khi đóng sự kiện, theo PTS |
 
+Khi đang chờ mở sự kiện, pipeline cần hai khung vượt ngưỡng VALID trong cửa sổ
+3,2 chu kỳ phân tích (160 ms ở 20 FPS). Nếu nguồn chậm hơn FPS mục tiêu, cửa
+sổ tính theo FPS nguồn. Event dùng PTS của khung vượt ngưỡng đầu để lấy
+pre-roll. Sau khi event mở, mỗi khung vượt ngưỡng tiếp tục gia hạn post-roll.
+
 Không có ngưỡng loại thành phần nhỏ theo diện tích riêng ngoài phép OPEN và ngưỡng tổng VALID. L2 giữ lượng tử hóa Otsu 8 bit, shadow detection tắt theo hợp đồng mask nhị phân. Số 0/255, kiểu dữ liệu, layout NV12, căn stride và đơn vị ns là hằng số biểu diễn, không đưa thành tham số chỉnh camera.
 
 ## Nguồn và bộ đệm
@@ -102,7 +107,7 @@ Mỗi `queue` GStreamer chặn khi chạm một trong ba giới hạn. Giá tr�
 | `validation_queue_max_messages` | 512 | Queue writer mask |
 | `validation_fourcc` | `mp4v` | FourCC 4 ký tự cho video mask, không dùng encode clip gốc |
 | `frame_stats_enabled` | 0 | Ghi CSV từng frame phân tích |
-| `stats_interval_sec` | 1.0 | Chu kỳ log; PERF dùng wall clock, log frame dùng PTS |
+| `stats_interval_sec` | 30.0 | Chu kỳ thống kê camera. Khi chẩn đoán ngắn hạn có thể đặt 1 giây |
 | `perf_stats_enabled` | 1 | Counter decode, latency, thời gian wall/thread CPU và chẩn đoán PTS |
 | `l2_capture_enabled` | 0 | Capture liên tục mask/density/PTS lossless cho phân tích offline |
 
@@ -129,15 +134,15 @@ Các thời gian watchdog phải trong (0,86400] giây. Source poll và writer E
 | Khóa | Mặc định | Ý nghĩa |
 | --- | --- | --- |
 | `status_interval_sec` | 10 | Khoảng giữa các dòng trạng thái launcher |
-| `system_sample_interval_sec` | 10 | Khoảng giữa các lần lấy counter CPU, nhiệt, RSS |
+| `system_sample_interval_sec` | 60 | Khoảng giữa các lần lấy counter CPU, nhiệt, RSS và kiểm tra dung lượng |
 | `affinity_snapshot_after_sec` | 15 | Chờ trước snapshot affinity; 0 lấy ở lượt đầu |
 | `launcher_poll_ms` | 1000 | Nhịp kiểm tra tiến trình/thời hạn; không dài hơn status/sample interval |
-| `evidence_sample_clip_count` | 2 | Số clip mẫu tối đa từ camera đầu; rải đều, mặc định đầu/cuối; 0 không lấy mẫu |
+| `evidence_sample_clip_count` | 2 | Tổng số clip mẫu cho `--evidence`. Chọn lần lượt từ các camera có clip vừa ngân sách. Đặt 0 để bỏ lấy mẫu |
 | `evidence_sample_max_mib` | 20 | Tổng dung lượng clip mẫu tối đa theo MiB; 0 không lấy mẫu |
 
 Nhịp là khoảng kiểm tra, không phải đồng hồ thời gian thực: công việc gom số liệu có thể làm dòng `elapsed` lệch nhẹ. Thời lượng chạy và số replica là **lựa chọn của từng lệnh** qua `--seconds`/`--replicas`, không phải ngưỡng phát hiện hardcode. Giá trị các nhịp/budget được binary kiểm tra rồi xuất `runtime_settings.tsv`; Bash không tự có bộ default khác.
 
-Giới hạn MiB chỉ tính byte video mẫu, không giới hạn toàn bộ log/chứng cứ. FFmpeg/ffprobe thiếu hoặc không được gọi thì không được coi là đã kiểm tra decode. Full video không bị xóa khi không được chọn làm mẫu.
+`evidence_sample_max_mib` giới hạn phần clip mẫu. Ngân sách chung cho dữ liệu chẩn đoán của launcher là 512 MiB. Xem [chính sách lưu log](../README.md#log-và-dữ-liệu-giám-sát).
 
 ## Danh sách camera và biến môi trường
 

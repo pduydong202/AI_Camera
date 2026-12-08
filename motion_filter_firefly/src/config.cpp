@@ -272,6 +272,7 @@ void writeRuntimeSettings(const Config& c, std::ostream& output) {
 #define S(k, f) output << k << '\t' << c.f << '\n'
     S("startup_warmup_sec", startupWarmupSec);
     S("status_interval_sec", statusIntervalSec);
+    S("rtsp_stall_timeout_sec", rtspStallTimeoutSec);
     S("system_sample_interval_sec", systemSampleIntervalSec);
     S("affinity_snapshot_after_sec", affinitySnapshotAfterSec);
     S("launcher_poll_ms", launcherPollMs);

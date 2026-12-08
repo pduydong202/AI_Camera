@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         check(argc == 6, "Usage: test_http_recorder fixture output url token good|event|reject|recovery|budget");
+        const HttpRuntime httpRuntime;
         gst_init(&argc, &argv);
         const auto packets = readPackets(argv[1]);
         Config cfg{};
@@ -77,6 +78,7 @@ int main(int argc, char** argv) {
             writer.endClip(id);
         };
         if (mode == "event") {
+            cfg.analysisTargetFps = 20.0;
             cfg.recordEnabled = 1;
             cfg.eventPreSec = cfg.eventPostSec = 2;
             cfg.recordRingSec = 4;
@@ -88,7 +90,8 @@ int main(int argc, char** argv) {
                 p->ptsNs += (i / 80) * 4000000000LL;
                 p->dtsNs += (i / 80) * 4000000000LL;
                 recorder.pushPacket(p);
-                if (auto signal = events.process(i >= 65 && i <= 70, p->ptsNs, p->durationNs)) {
+                const bool motion = i == 15 || (i >= 65 && i <= 70);
+                if (auto signal = events.process(motion, p->ptsNs, p->durationNs)) {
                     if (signal->type == EventSignal::Type::Start) recorder.startEvent(signal->eventId, signal->ptsNs);
                     else recorder.stopEvent(signal->eventId);
                 }

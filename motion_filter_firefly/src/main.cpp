@@ -8,6 +8,7 @@
 #include "recorder.hpp"
 #include "redact.hpp"
 #include "sample_stats.hpp"
+#include "session_csv.hpp"
 #include "supervised_process.hpp"
 #include "validation_recorder.hpp"
 
@@ -25,12 +26,12 @@
 #include <ctime>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sched.h>
 #include <sstream>
 #include <stdexcept>
@@ -340,6 +341,7 @@ int main(int argc, char** argv) {
                                        options, stopFlag, std::cout);
         }
         const recovery::Progress progress(progressFd);
+        std::optional<HttpRuntime> httpRuntime;
         if (cfg.recordEnabled && cfg.recordDestination == "http") {
             const auto* url = std::getenv(cfg.recordServerUrlEnv.c_str());
             const auto* token = std::getenv(cfg.recordTokenEnv.c_str());
@@ -354,11 +356,19 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Invalid video server URL/token (use a base HTTP(S) URL without credentials)");
             while (!cfg.recordServerUrl.empty() && cfg.recordServerUrl.back() == '/')
                 cfg.recordServerUrl.pop_back();
+            if (cfg.httpTimeoutSec * 1000.0 < 2.0 * cfg.httpFragmentMs)
+                LogLine(std::cerr) << "[HTTP WARNING] http_timeout_sec=" << cfg.httpTimeoutSec
+                                   << " leaves less than one extra fragment of mux idle time"
+                                   << " (http_fragment_ms=" << cfg.httpFragmentMs << ")."
+                                   << " Measure inter-fragment gaps under load and allow headroom"
+                                   << " within the watchdog shutdown deadline.\n";
+            httpRuntime.emplace();
         }
         gst_init(&argc, &argv);
         cv::setUseOptimized(true);
         cv::setNumThreads(cfg.opencvThreads);
-        if (const char* run = std::getenv("MOTION_RUN_ID")) {
+        const char* run = std::getenv("MOTION_RUN_ID");
+        if (run) {
             if (safe(run) != run)
                 throw std::runtime_error("Invalid run id");
             cfg.outputRoot = (fs::path(cfg.outputRoot) / run).string();
@@ -371,17 +381,25 @@ int main(int argc, char** argv) {
         if (cfg.recordDestination == "file") fs::create_directories(root / "clips");
         if (cfg.validationEnabled) fs::create_directories(root / "masks");
 
-        std::ofstream eventCsv(root / "events.csv");
-        eventCsv.exceptions(std::ios::badbit | std::ios::failbit);
-        eventCsv << "event,start_sec,stop_sec\n";
-        std::ofstream stats;
+        const auto csvLimit = run ? SessionCsv::segmentBytes : 0U;
+        SessionCsv eventCsv(root / "events.csv", "event,start_sec,stop_sec\n", csvLimit);
+        auto writeEvent = [&](std::uint64_t id, std::int64_t startNs, std::int64_t stopNs) {
+            std::ostringstream row;
+            row << id << ',' << sec(startNs) << ',' << sec(stopNs) << '\n';
+            eventCsv.append(row.str(), true);
+        };
+        std::optional<SessionCsv> stats;
+        const char* logDir = std::getenv("MOTION_LOG_DIR");
+        const fs::path pressureMarker = logDir ? fs::path(logDir) / ".low_space" : fs::path{};
+        auto nextPressureCheck = Clock::time_point::min();
+        bool lowSpace = false;
         if (cfg.frameStatsEnabled) {
-            stats.open(root / "frame_stats.csv");
-            stats.exceptions(std::ios::badbit | std::ios::failbit);
-            stats << "pts_sec,warmup,fg_ratio,l1_raw,l1_clean,l2_repeat,repeat_cells,repeat_otsu,"
-                     "l2_components,l2_repeat_components,l2_novel_components,l3_rain,ta_object_"
-                     "seed,w_object_seed,l_protected,components,repeat_explained,rain_explained,"
-                     "fully_explained,valid_components,valid_pixels,valid_ratio,motion\n";
+            stats.emplace(
+                root / "frame_stats.csv",
+                "pts_sec,warmup,fg_ratio,l1_raw,l1_clean,l2_repeat,repeat_cells,repeat_otsu,"
+                "l2_components,l2_repeat_components,l2_novel_components,l3_rain,ta_object_"
+                "seed,w_object_seed,l_protected,components,repeat_explained,rain_explained,"
+                "fully_explained,valid_components,valid_pixels,valid_ratio,motion\n", csvLimit);
         }
 
         // Open before starting worker threads so an open failure is handled by
@@ -439,6 +457,10 @@ int main(int argc, char** argv) {
         long long motionFrames = 0;
         std::int64_t firstPts = -1, lastPts = 0, lastDur = 0, nextLogPts = 0;
         const auto wallStart = Clock::now();
+        const bool reportHeartbeat = std::getenv("MOTION_LAUNCHER_PID") != nullptr;
+        const auto heartbeatInterval = std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(std::min(2.0, cfg.rtspStallTimeoutSec / 3.0)));
+        auto nextHeartbeat = wallStart;
         GrayFrame frame;
         const bool measure = cfg.perfStatsEnabled != 0;
         const bool measureBandwidth = source.isRtsp();
@@ -522,7 +544,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                events = std::make_unique<EventManager>(cfg);
+                events = std::make_unique<EventManager>(cfg, frame.fps);
                 if (cfg.validationEnabled != 0) {
                     eventMasks = std::make_unique<ValidationRecorder>(
                         cfg, std::min(frame.fps, cfg.analysisTargetFps), frame.image.size());
@@ -610,9 +632,7 @@ int main(int argc, char** argv) {
                 } else {
                     const auto st =
                         starts.count(signal->eventId) ? starts[signal->eventId] : signal->ptsNs;
-                    eventCsv << signal->eventId << ',' << sec(st - firstPts) << ','
-                             << sec(signal->ptsNs - firstPts) << '\n';
-                    eventCsv.flush();
+                    writeEvent(signal->eventId, st - firstPts, signal->ptsNs - firstPts);
                     recorder.stopEvent(signal->eventId);
                     if (eventMasks)
                         eventMasks->stopEvent(signal->eventId);
@@ -633,8 +653,14 @@ int main(int argc, char** argv) {
                                1e6;
             }
 
-            if (stats.is_open()) {
-                stats << sec(frame.ptsNs - firstPts) << ',' << (r.warmupDone ? 1 : 0) << ','
+            if (stats && !pressureMarker.empty() && Clock::now() >= nextPressureCheck) {
+                std::error_code ec;
+                lowSpace = fs::exists(pressureMarker, ec);
+                nextPressureCheck = Clock::now() + std::chrono::seconds(5);
+            }
+            if (stats && !lowSpace) {
+                std::ostringstream row;
+                row << sec(frame.ptsNs - firstPts) << ',' << (r.warmupDone ? 1 : 0) << ','
                       << r.fgRatio << ',' << r.l1RawPixels << ',' << r.l1Pixels << ','
                       << r.l2RepeatEvidencePixels << ',' << r.l2RepeatCells << ',' << r.l2RepeatOtsu
                       << ',' << r.l2CandidateComponents << ',' << r.l2RepetitiveComponents << ','
@@ -645,6 +671,7 @@ int main(int argc, char** argv) {
                       << r.fullyExplainedComponents << ',' << r.validComponents << ','
                       << r.validPixels << ',' << r.validRatio << ',' << (r.hasValidMotion ? 1 : 0)
                       << '\n';
+                stats->append(row.str());
             }
 
             if (frame.ptsNs - firstPts >= nextLogPts) {
@@ -766,6 +793,15 @@ int main(int argc, char** argv) {
                 }
             }
             progress.frame();
+            if (reportHeartbeat) {
+                const auto now = Clock::now();
+                if (now >= nextHeartbeat) {
+                    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now.time_since_epoch()).count();
+                    LogLine(std::cout) << "[FRAME_HEARTBEAT] monotonic_ms=" << milliseconds << '\n';
+                    nextHeartbeat = now + heartbeatInterval;
+                }
+            }
         }
 
         // Stop and join consumers before EOS/finalizing clips or releasing MPP.
@@ -777,8 +813,7 @@ int main(int argc, char** argv) {
             if (auto signal = events->finish(endPts)) {
                 const auto st =
                     starts.count(signal->eventId) ? starts[signal->eventId] : signal->ptsNs;
-                eventCsv << signal->eventId << ',' << sec(st - firstPts) << ','
-                         << sec(signal->ptsNs - firstPts) << '\n';
+                writeEvent(signal->eventId, st - firstPts, signal->ptsNs - firstPts);
                 recorder.stopEvent(signal->eventId);
                 if (eventMasks)
                     eventMasks->stopEvent(signal->eventId);

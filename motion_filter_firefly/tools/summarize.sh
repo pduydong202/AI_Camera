@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/log_segments.sh"
 log_dir="${1:?Usage: bash tools/summarize.sh <log_dir> [warmup_sec]}"
 warmup_sec="${2:-$(awk '$1 == "startup_warmup_sec:" {print $2; exit}' "$script_dir/../config.yaml")}"
 if [[ ! -d "$log_dir" || ! "$warmup_sec" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
@@ -13,10 +14,12 @@ if ((${#log_files[@]} == 0)); then
     echo "No camera log files found."
     exit 1
 fi
-printf 'SUMMARY (windows starting after warmup=%s seconds)\n' "$warmup_sec"
+printf 'SUMMARY (retained windows starting after warmup=%s seconds)\n' "$warmup_sec"
 for log_file in "${log_files[@]}"; do
     label="${log_file##*/}"
     label="${label%.log}"
+    retained_segments "$log_file"
+    printf '%s retained_log_segments=%d\n' "$label" "${#segments[@]}"
     awk -v label="$label" -v warmup="$warmup_sec" '
         /\[PERF\]/ {
             for (key in value) delete value[key]
@@ -85,7 +88,7 @@ for log_file in "${log_files[@]}"; do
                 printf "\n"
             }
         }
-    ' "$log_file"
+    ' "${segments[@]}"
     awk -v label="$label" -v warmup="$warmup_sec" '
         BEGIN {
             count=split("setup mog cleanup l2_prior ccl l2_evidence l2_update l3 decision debug",names," ")
@@ -122,7 +125,7 @@ for log_file in "${log_files[@]}"; do
                 printf "\n"
             }
         }
-    ' "$log_file"
+    ' "${segments[@]}"
     awk -v label="$label" -v warmup="$warmup_sec" '
         /\[PTS\]/ {
             for (k in v) delete v[k]
@@ -147,5 +150,5 @@ for log_file in "${log_files[@]}"; do
                     printf "%s PTS branch=%s observed=%d repaired=%d raw_missing=%d raw_duplicate=%d raw_backward=%d catchup=%d repair_run_max=%d offset_max_ms=%.6f raw_forward_gap_max_ms=%.6f raw_backward_gap_max_ms=%.6f\n",label,b,observed[b],repaired[b],missing[b],duplicate[b],backward[b],catchup[b],runmax[b],offsetmax[b],forwardmax[b],backwardmax[b]
             }
         }
-    ' "$log_file"
+    ' "${segments[@]}"
 done
