@@ -2,7 +2,7 @@
 
 Bộ lọc chuyển động dành cho **Firefly RK3588**, sử dụng giải mã H.264/H.265 bằng MPP, thu nhỏ NV12 bằng RGA, xử lý thuật toán L1/L2/L3 trên CPU và ghi lại clip sự kiện từ luồng nén gốc.
 
-Dự án dùng **C++17 và Bash** trên Firefly. Bộ nhận thử nghiệm trên Optiplex dùng Python 3, FFmpeg và GStreamer; test tích hợp HTTP cũng dùng Python.
+Dự án dùng C++17 cho pipeline camera. Launcher trên Firefly dùng Bash và Python 3 để quản lý log. Bộ nhận trên Optiplex dùng Python 3, FFmpeg và GStreamer.
 
 **Đầu ra mặc định hiện tại:** gửi video sự kiện trực tiếp qua HTTP tới Optiplex,
 giữ pre/post-roll trong RAM, không tạo file video trên Firefly. Cài đặt và kiểm
@@ -48,6 +48,7 @@ Cấu hình được quản lý tập trung:
 - Header và thư viện `librga`.
 - Header và thư viện `libcurl` (`libcurl4-openssl-dev`).
 - Bash, GNU coreutils, procps, util-linux, awk và tar.
+- Python 3.9 trở lên cho launcher và gói chứng cứ (Ubuntu 22.04 có Python 3.10).
 
 FFmpeg/ffprobe và Python 3 là bắt buộc cho test tích hợp HTTP. Một số bước kiểm
 tra media cũ trong collector vẫn được bỏ qua khi thiếu FFmpeg; điều đó không
@@ -347,11 +348,15 @@ Thư mục `logs/` lưu thông tin phục vụ chẩn đoán:
 - Thông tin clip.
 - Báo cáo kiểm tra.
 
-Dòng `cameras_with_perf=8/8` chỉ cho biết cả 8 log đã xuất hiện bản ghi PERF; cần xem `summary.txt` để xác định FPS thực tế.
+`cameras_with_recent_frames=8/8` đếm những camera vừa xử lý frame trong khoảng `rtsp_stall_timeout_sec`, kể cả khi tắt PERF. Mặc định launcher ghi thống kê camera mỗi 30 giây và lấy mẫu hệ thống mỗi 60 giây.
+
+Trong một phiên chạy bằng `run.sh`, mỗi log camera, luồng số liệu hệ thống, bảng `events.csv` và `frame_stats.csv` (nếu bật) giữ tối đa bốn file 4 MiB. File hiện tại dùng tên gốc, ba đoạn cũ có đuôi `.1`, `.2`, `.3` theo thứ tự từ mới đến cũ. Báo cáo lúc dừng tổng hợp phần dữ liệu còn lưu.
+
+Launcher kiểm tra dung lượng lúc khởi động, theo chu kỳ lấy mẫu hệ thống và sau khi thu thập. Dữ liệu chẩn đoán đã đóng của các phiên do phiên bản này quản lý được giữ tối đa 7 ngày. Khi vượt ngân sách 512 MiB hoặc dung lượng trống xuống dưới 5 GiB, launcher dọn phần đã đóng theo thứ tự cũ nhất trước. Nếu vẫn thiếu chỗ, launcher giảm ghi thống kê định kỳ và ưu tiên log lỗi, sự kiện. Tổng dung lượng có thể vượt ngân sách giữa hai lần kiểm tra. Clip gốc và log của các phiên trước khi nâng cấp có chính sách lưu trữ riêng.
 
 ### Evidence
 
-Thư mục `evidence/` lưu gói chứng cứ, bao gồm log, báo cáo và clip mẫu theo giới hạn YAML.
+Thêm `--evidence` vào lệnh chạy, ví dụ `bash run.sh --seconds 180 --evidence`, để tạo `evidence/<run_id>.tar.gz` khi dừng. Gói gồm log còn lưu, bảng sự kiện và clip mẫu theo giới hạn YAML. Dịch vụ ghi hash SHA-256 và thông tin plugin vào log mỗi phiên. Việc tạo archive cũng chịu ngân sách dung lượng và ngưỡng trống của ổ đĩa.
 
 Ở chế độ file, clip đầy đủ nằm trong `output/`. Ở chế độ HTTP, video nằm trên Optiplex.
 

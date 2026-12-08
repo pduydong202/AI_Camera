@@ -111,7 +111,7 @@ struct Config {
     // Launcher/measurement settings are exported by --runtime-settings after
     // the same strict validation used by the camera workers.
     int statusIntervalSec = 10;
-    int systemSampleIntervalSec = 10;
+    int systemSampleIntervalSec = 60;
     int affinitySnapshotAfterSec = 15;
     int launcherPollMs = 1000;
     int evidenceSampleClipCount = 2;

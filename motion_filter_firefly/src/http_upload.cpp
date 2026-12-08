@@ -7,11 +7,23 @@
 #include <memory>
 #include <stdexcept>
 
+HttpRuntime::HttpRuntime() {
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+        throw std::runtime_error("Cannot initialize HTTP client");
+#ifdef CURL_VERSION_THREADSAFE
+    threadSafeCleanup_ = (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_THREADSAFE) != 0;
+#endif
+}
+
+HttpRuntime::~HttpRuntime() {
+    // GLib/OpenCV may retain library-owned threads after the last pipeline closes.
+    // Older libcurl builds require a single-threaded process even for global cleanup.
+    if (threadSafeCleanup_)
+        curl_global_cleanup();
+}
+
 HttpUpload::HttpUpload(std::string url, std::string token, std::size_t maxBytes, double timeoutSec)
     : url_(std::move(url)), token_(std::move(token)), maxBytes_(maxBytes), timeoutSec_(timeoutSec) {
-    static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
-    if (initialized != CURLE_OK)
-        throw std::runtime_error("Cannot initialize HTTP client");
     thread_ = std::thread(&HttpUpload::run, this);
 }
 

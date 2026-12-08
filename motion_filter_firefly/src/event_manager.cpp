@@ -2,19 +2,36 @@
 #include <algorithm>
 #include <cmath>
 
-EventManager::EventManager(const Config& c)
+namespace {
+constexpr double nsPerSecond = 1e9;
+constexpr double confirmationPeriods = 3.2;
+}
+
+EventManager::EventManager(const Config& c, double sourceFps)
     : postNs_(std::max<std::int64_t>(
-          0, static_cast<std::int64_t>(std::llround(c.eventPostSec * 1e9)))) {}
+          0, static_cast<std::int64_t>(std::llround(c.eventPostSec * nsPerSecond)))) {
+    const auto analysisFps = sourceFps > 0.0 ? std::min(sourceFps, c.analysisTargetFps)
+                                            : c.analysisTargetFps;
+    confirmationWindowNs_ = std::llround(confirmationPeriods * nsPerSecond /
+                                         std::max(0.1, analysisFps));
+}
 
 std::optional<EventSignal> EventManager::process(bool motion, std::int64_t pts, std::int64_t dur) {
     const auto end = pts + std::max<std::int64_t>(0, dur);
     if (!active_) {
         if (!motion)
             return std::nullopt;
+        if (!pendingStart_ || pts <= *pendingStart_ ||
+            pts - *pendingStart_ > confirmationWindowNs_) {
+            pendingStart_ = pts;
+            return std::nullopt;
+        }
+        const auto start = *pendingStart_;
+        pendingStart_.reset();
         active_ = true;
         activeId_ = nextId_++;
         lastMotionEnd_ = end;
-        return EventSignal{EventSignal::Type::Start, activeId_, pts};
+        return EventSignal{EventSignal::Type::Start, activeId_, start};
     }
     if (motion) {
         lastMotionEnd_ = std::max(lastMotionEnd_, end);
@@ -29,6 +46,7 @@ std::optional<EventSignal> EventManager::process(bool motion, std::int64_t pts, 
 }
 
 std::optional<EventSignal> EventManager::finish(std::int64_t end) {
+    pendingStart_.reset();
     if (!active_)
         return std::nullopt;
     active_ = false;

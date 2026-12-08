@@ -41,7 +41,7 @@ validation_ring_sec: 4.0
 validation_queue_max_messages: 512
 validation_fourcc: "mp4v"
 frame_stats_enabled: 0
-stats_interval_sec: 1.0
+stats_interval_sec: 30.0
 perf_stats_enabled: 1
 l2_capture_enabled: 0
 
@@ -91,7 +91,7 @@ rtsp_retry_multiplier: 2.0
 # Tan suat thong bao/thu so do va gioi han clip mau trong goi evidence.
 # 0 clip hoac 0 MiB: khong sao chep clip mau; video goc van nam trong output.
 status_interval_sec: 10
-system_sample_interval_sec: 10
+system_sample_interval_sec: 60
 affinity_snapshot_after_sec: 15
 launcher_poll_ms: 1000
 evidence_sample_clip_count: 2
