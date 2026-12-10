@@ -55,8 +55,8 @@ def main():
     parser.add_argument("fixture")
     parser.add_argument("--keep-failed", type=Path)
     parser.add_argument("--fixture", dest="fixture_override", type=Path, help="override the 80-frame 20-fps test fixture")
-    cases = ("good", "event", "jitter", "tiny", "reject", "remux_reject", "recovery", "budget", "stall", "recheck",
-             "no_keyframe", "backlog", "abort", "ack_lost", "conflict", "ack_race")
+    cases = ("good", "unicode", "event", "jitter", "tiny", "reject", "remux_reject", "recovery", "budget", "stall",
+             "recheck", "no_keyframe", "backlog", "abort", "ack_lost", "conflict", "ack_race")
     parser.add_argument("--case", choices=cases, action="append", help="run selected integration case(s)")
     args = parser.parse_args()
     binary, fixture = str(Path(args.binary).resolve()), Path(args.fixture).resolve()
@@ -65,7 +65,8 @@ def main():
     for mode in args.case or cases:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            server = Receiver(("127.0.0.1", 0), root / "remote", "test-secret")
+            remote = root / ('máy nhận "café"' if mode == "unicode" else "remote")
+            server = Receiver(("127.0.0.1", 0), remote, "test-secret")
             patcher = None
             if mode == "recheck":
                 server.keep_failed_count = 1
@@ -108,10 +109,11 @@ def main():
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
+                sender_mode = {"unicode": "good", "remux_reject": "reject", "recheck": "reject"}.get(mode, mode)
                 command = [binary, str(fixture), str(root / "local"),
                            f"http://127.0.0.1:{server.server_port}",
                            "wrong-token" if mode == "reject" else "test-secret",
-                           "reject" if mode in ("remux_reject", "recheck") else mode]
+                           sender_mode]
                 result = subprocess.run(command, capture_output=True, text=True, timeout=20)
                 print(result.stdout, end="", flush=True)
                 print(result.stderr, end="", file=sys.stderr, flush=True)
@@ -133,12 +135,12 @@ def main():
                             break
                         assert time.monotonic() < deadline, "receiver did not clean up cancelled upload"
                         time.sleep(0.01)
-                clips = list((root / "remote").rglob("clip.mp4"))
+                clips = list(remote.rglob("clip.mp4"))
                 assert len(clips) == (0 if mode in ("reject", "remux_reject", "stall", "recheck", "abort", "conflict") else 1), (mode, clips)
                 if mode == "recheck":
                     patcher.stop()
                     patcher = None
-                    samples = list((root / "remote/_failed").glob("*/upload.mp4.part"))
+                    samples = list((remote / "_failed").glob("*/upload.mp4.part"))
                     assert len(samples) == 1
                     report = verify_sample(samples[0], root / "offline")
                     assert report["packets"] == 80
@@ -154,7 +156,7 @@ def main():
                     subprocess.run([binary, "--verify-event" if mode == "event" else "--verify-jitter" if mode == "jitter" else "--verify-tiny" if mode == "tiny" else "--verify",
                                     str(fixture), str(clip)], check=True, timeout=10)
                 if mode != "recheck":
-                    assert not list((root / "remote").rglob("*.part")), "incomplete upload published"
+                    assert not list(remote.rglob("*.part")), "incomplete upload published"
             except BaseException:
                 if args.keep_failed:
                     shutil.copytree(root, args.keep_failed / mode, dirs_exist_ok=True)

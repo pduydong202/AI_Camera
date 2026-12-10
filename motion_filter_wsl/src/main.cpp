@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
             static_cast<std::int64_t>(std::llround(1e9 / analysisFps));
 
         MotionPipeline motion(cfg, fps, analysis);
-        EventManager events(cfg);
+        EventManager events(cfg, fps);
 
         OfflineClipRecorder recorder(
             cfg,

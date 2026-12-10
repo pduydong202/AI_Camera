@@ -1,3 +1,4 @@
+#include "config.hpp"
 #include "event_manager.hpp"
 
 #include <iostream>

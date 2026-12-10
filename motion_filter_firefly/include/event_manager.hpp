@@ -1,5 +1,4 @@
 #pragma once
-#include "config.hpp"
 #include <cstdint>
 #include <optional>
 
@@ -12,7 +11,10 @@ struct EventSignal {
 
 class EventManager {
   public:
-    explicit EventManager(const Config& cfg, double sourceFps = 0.0);
+    template <typename Settings>
+    explicit EventManager(const Settings& cfg, double sourceFps = 0.0)
+        : EventManager(cfg.eventPostSec, cfg.analysisTargetFps, sourceFps) {}
+
     std::optional<EventSignal> process(bool motion, std::int64_t ptsNs, std::int64_t durationNs);
     std::optional<EventSignal> finish(std::int64_t lastEndPtsNs);
 
@@ -21,6 +23,8 @@ class EventManager {
     }
 
   private:
+    EventManager(double postSec, double analysisTargetFps, double sourceFps);
+
     std::int64_t postNs_ = 0;
     std::int64_t confirmationWindowNs_ = 0;
     std::optional<std::int64_t> pendingStart_;

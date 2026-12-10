@@ -57,6 +57,6 @@ Sparse L3 chỉ tính trong bounding rectangle chứa foreground hiện tại, c
 
 Bỏ một thành phần khi L2 giải thích toàn bộ nó **hoặc** L3 giải thích toàn bộ nó. Phần còn lại được giữ nguyên cả thành phần. VALID ratio là số pixel giữ lại / tổng pixel ảnh phân tích.
 
-Sau warmup theo PTS, `hasValidMotion` đúng khi có VALID và ratio ≥ `event_min_valid_ratio`. EventManager mở sự kiện, kéo dài khi còn motion, đóng sau khoảng yên lặng `event_post_sec`; kết thúc tiến trình cũng đóng sự kiện đang mở. Clip bắt đầu từ keyframe thích hợp trước mốc pre-roll nếu có trong ring, giữ payload nén gốc và rebase PTS/DTS về timeline clip.
+Sau warmup theo PTS, `hasValidMotion` đúng khi có VALID và ratio ≥ `event_min_valid_ratio`. `EventManager` mở sự kiện sau hai khung VALID trong 3,2 chu kỳ phân tích (160 ms ở 20 FPS) và dùng PTS của khung đầu làm mốc mở. Trong sự kiện, mỗi khung VALID gia hạn post-roll. Sự kiện đóng sau khoảng yên lặng `event_post_sec` hoặc khi kết thúc tiến trình. Clip bắt đầu từ keyframe thích hợp trước mốc pre-roll nếu có trong ring, giữ payload nén gốc và rebase PTS/DTS về timeline clip.
 
 Các cửa sổ TA/L2 tính bằng **frame đã phân tích**, không theo số frame nguồn đã giải mã. Khi phân tích bị tụt FPS/bỏ frame, khoảng thời gian vật lý tương ứng có thể đổi; test tương đương không chứng minh độ chính xác không đổi dưới quá tải.

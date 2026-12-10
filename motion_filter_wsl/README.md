@@ -29,7 +29,7 @@ Event Detection & Recording
 | **L2** | Giảm chuyển động lặp bằng grid history và component containment |
 | **L3** | Xác định bằng chứng mưa/nhiễu bằng TAWL |
 | **VALID** | Xác định connected components hợp lệ |
-| **Event** | Xác nhận sự kiện theo tỷ lệ diện tích VALID |
+| **Event** | Xác nhận sự kiện bằng hai khung vượt ngưỡng diện tích VALID |
 
 ## 2. Logic xử lý
 
@@ -39,6 +39,7 @@ Các cơ chế chính:
 - **L2 Re-entry:** `reentryArmed` tự hết hạn theo cửa sổ lịch sử L2.
 - **L2 Otsu:** Chuyển trực tiếp `repeatEvidence` từ `[0,1]` sang `[0,255]`, áp dụng Otsu trên toàn bộ grid, bao gồm zero cells.
 - **VALID:** Connected component chưa được L2/L3 giải thích hoàn toàn được tính toàn bộ vào valid area.
+- **Mở sự kiện:** WSL dùng chung `EventManager` với Firefly. Hai khung vượt ngưỡng VALID trong 3,2 chu kỳ phân tích (160 ms ở 20 FPS) xác nhận sự kiện. Mốc mở lấy từ PTS của khung đầu.
 
 Cấu hình mặc định:
 

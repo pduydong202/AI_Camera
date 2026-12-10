@@ -128,9 +128,10 @@ def finalize_mp4(path):
         repairs = repair_streaming_defaults(path)
         # Keep the sender's microsecond resolution; an automatic timescale can
         # merge distinct close timestamps during this otherwise lossless remux.
-        subprocess.run(["gst-launch-1.0", "-q", "filesrc", "location=" + json.dumps(str(path)),
+        # Keep property values quoted for GStreamer, which does not decode JSON Unicode escapes.
+        subprocess.run(["gst-launch-1.0", "-q", "filesrc", "location=" + json.dumps(str(path), ensure_ascii=False),
                         "!", "qtdemux", "name=demux", "demux.video_0", "!", "mp4mux", "faststart=true", "trak-timescale=1000000",
-                        "!", "filesink", "location=" + json.dumps(str(normalized))],
+                        "!", "filesink", "location=" + json.dumps(str(normalized), ensure_ascii=False)],
                        capture_output=True, timeout=10, check=True)
         result = inspect_mp4(normalized, strict_timing=True)
         normalized.replace(path)
