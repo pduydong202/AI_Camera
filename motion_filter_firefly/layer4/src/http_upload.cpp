@@ -1,4 +1,5 @@
 #include "http_upload.hpp"
+#include "layer4/video_delivery.hpp"
 #include <curl/curl.h>
 #include <algorithm>
 #include <chrono>
@@ -6,6 +7,8 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+
+namespace layer4 {
 
 HttpRuntime::HttpRuntime() {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
@@ -230,3 +233,5 @@ HttpUpload::Completion HttpUpload::finish(double waitSec) {
     // whether the receiver committed the clip before losing its response.
     return consumedEof_ ? Completion::Unconfirmed : Completion::Incomplete;
 }
+
+} // namespace layer4

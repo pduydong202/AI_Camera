@@ -10,17 +10,7 @@
 #include <thread>
 #include <vector>
 
-// Own the global libcurl state in the HTTP process, before any media threads start.
-class HttpRuntime {
-  public:
-    HttpRuntime();
-    ~HttpRuntime();
-    HttpRuntime(const HttpRuntime&) = delete;
-    HttpRuntime& operator=(const HttpRuntime&) = delete;
-
-  private:
-    bool threadSafeCleanup_ = false;
-};
+namespace layer4 {
 
 // One streaming PUT per event. No temporary files, redirects or automatic replay.
 // Producers never wait for the network; exceeding the byte budget aborts this event.
@@ -55,3 +45,5 @@ class HttpUpload {
     std::string error_;
     std::thread thread_;
 };
+
+} // namespace layer4

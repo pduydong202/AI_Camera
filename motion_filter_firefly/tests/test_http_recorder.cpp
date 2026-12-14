@@ -1,5 +1,6 @@
 #include "recorder_fixture.hpp"
 #include "event_manager.hpp"
+#include "layer4/video_delivery.hpp"
 #include <fstream>
 #include <thread>
 
@@ -44,7 +45,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         check(argc == 6, "Usage: test_http_recorder fixture output url token mode");
-        const HttpRuntime httpRuntime;
+        const layer4::HttpRuntime httpRuntime;
         gst_init(&argc, &argv);
         const auto packets = readPackets(argv[1]);
         Config cfg{};

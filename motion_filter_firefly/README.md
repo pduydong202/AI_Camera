@@ -23,6 +23,7 @@ Hệ thống gồm các thành phần chính:
 | L2 | Giảm chuyển động lặp lại theo không gian và thời gian |
 | L3 | Lọc chuyển động không hợp lệ bằng TAWL |
 | Event Recorder | Ghi clip từ luồng video nén gốc |
+| L4 Video Delivery | Gửi clip sự kiện qua HTTP và xử lý xác nhận từ Optiplex |
 | Supervisor | Quản lý tiến trình camera, watchdog và reconnect |
 | Monitoring | Theo dõi FPS, CPU, RAM, nhiệt độ và trạng thái xử lý |
 
@@ -428,6 +429,7 @@ Chi tiết: [KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
 motion_filter_firefly/
 ├── src/                  # Mã nguồn C++ chính
 ├── include/              # Header C++
+├── layer4/               # Module C++ gửi clip qua HTTP
 ├── tests/                # Kiểm thử tự động
 ├── tools/                # Công cụ kiểm tra và chẩn đoán
 ├── docs/                 # Tài liệu kỹ thuật

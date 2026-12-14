@@ -23,7 +23,7 @@ read -r -a flags <<< "$options"
 # Exercise the real launcher in an isolated copy. Self-tests must not leave
 # simulated logs/evidence in the production project's run directories.
 mkdir -p "$temporary_dir/project"
-cp -a run.sh tools src include config.yaml "$temporary_dir/project/"
+cp -a run.sh tools src include layer4 config.yaml "$temporary_dir/project/"
 cd "$temporary_dir/project"
 python3 - "$temporary_dir" <<'PY'
 from pathlib import Path
@@ -76,6 +76,8 @@ bash run.sh --replicas 3 --seconds 3 > "$temporary_dir/run.txt" 2>&1
 grep -q '\[RUN\] elapsed=1s' "$temporary_dir/run.txt"
 grep -q 'cameras_with_recent_frames=3/3' "$temporary_dir/run.txt"
 first_log=$(sed -n 's/.* logs=//p' "$temporary_dir/run.txt" | head -1)
+grep -q '  layer4/src/video_delivery.cpp$' "$first_log/source_sha256.txt"
+grep -q '  layer4/include/layer4/video_delivery.hpp$' "$first_log/source_sha256.txt"
 grep -q '^SNAPSHOT elapsed_sec=1$' "$first_log/process_samples.txt"
 grep -q $'^launcher_poll_ms\t100$' "$first_log/runtime_settings.tsv"
 grep -q $'^evidence_sample_clip_count\t0$' "$first_log/runtime_settings.tsv"

@@ -2,6 +2,7 @@
 #include "event_manager.hpp"
 #include "gst_mpp_source.hpp"
 #include "l2_capture.hpp"
+#include "layer4/video_delivery.hpp"
 #include "log_line.hpp"
 #include "main_affinity.hpp"
 #include "motion_pipeline.hpp"
@@ -341,7 +342,7 @@ int main(int argc, char** argv) {
                                        options, stopFlag, std::cout);
         }
         const recovery::Progress progress(progressFd);
-        std::optional<HttpRuntime> httpRuntime;
+        std::optional<layer4::HttpRuntime> httpRuntime;
         if (cfg.recordEnabled && cfg.recordDestination == "http") {
             const auto* url = std::getenv(cfg.recordServerUrlEnv.c_str());
             const auto* token = std::getenv(cfg.recordTokenEnv.c_str());

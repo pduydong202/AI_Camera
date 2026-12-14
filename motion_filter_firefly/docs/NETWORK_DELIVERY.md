@@ -4,6 +4,10 @@ Bản thử dùng Firefly RK3588 để lọc chuyển động; Optiplex Ubuntu 2
 video sự kiện. L1/L2/L3, điều kiện VALID và pre/post-roll giữ nguyên. Không cần IP
 cố định trong mã: đổi `VIDEO_SERVER_URL` khi chuyển LAN, VPN hoặc HTTPS.
 
+Module C++ `layer4_video_delivery` trong `layer4/` nhận clip sự kiện từ recorder,
+gửi fragmented MP4 qua HTTP và xử lý xác nhận từ Optiplex. Video giữ luồng nén
+gốc H.264/H.265.
+
 ## 1. Chạy bộ nhận trên Optiplex
 
 Chép repository lên Optiplex, rồi từ thư mục gốc repository:

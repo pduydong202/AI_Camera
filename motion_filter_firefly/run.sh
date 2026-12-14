@@ -108,7 +108,8 @@ cp -- "$config_file" "$log_dir/config.yaml"
 printf '%s\n' "$runtime_settings" > "$log_dir/runtime_settings.tsv"
 printf '%s\n' "$inventory" > "$log_dir/camera_inventory.tsv"
 printf 'run_id=%s\ncameras=%s\nseconds=%s\n' "$tag" "${#ids[@]}" "$duration" > "$log_dir/run.txt"
-sha256sum src/*.cpp include/*.hpp > "$log_dir/source_sha256.txt"
+sha256sum src/*.cpp include/*.hpp layer4/src/*.cpp layer4/src/*.hpp layer4/include/layer4/*.hpp \
+    > "$log_dir/source_sha256.txt"
 sha256sum run.sh tools/{system_snapshot,collect,summarize,log_segments}.sh \
     tools/{camera_logs,diagnostic_retention,summarize_rss,summarize_delivery,pack_evidence}.py \
     > "$log_dir/script_sha256.txt"
