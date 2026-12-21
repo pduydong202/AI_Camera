@@ -79,7 +79,36 @@ int main(int argc, char** argv) {
             for (auto it = middle; it != packets.end(); ++it) writer.pushPacket(id, *it);
             writer.endClip(id);
         };
-        if (mode == "event") {
+        if (mode == "late_approval") {
+            cfg.recordEnabled = 1;
+            cfg.recordRingSec = 4;
+            cfg.eventPreSec = 2;
+            EncodedRecorder recorder(cfg, writer, "h264", 1);
+            // The oversized prefix must never reach the muxer. Force a ring
+            // rollover and then leave more than 8 MiB before the real video.
+            for (int i = 0; i < 4; ++i) {
+                auto prefix = std::make_shared<EncodedPacket>();
+                prefix->data.resize(9U * 1024U * 1024U);
+                prefix->keyframe = true;
+                prefix->ptsNs = i * 1000000000LL;
+                recorder.pushPacket(prefix);
+                if (i == 0) {
+                    check(recorder.stageEvent(99, 0), "could not stage oversized GOP");
+                    check(!recorder.approveEvent(99, 0), "oversized GOP reached HTTP");
+                    check(recorder.stageEvent(1, 0), "could not stage delayed approval");
+                }
+            }
+            check(recorder.candidateHealthy(1), "rolling history dropped pending event");
+            for (std::size_t i = 0; i < packets.size(); ++i) {
+                auto packet = std::make_shared<EncodedPacket>(*packets[i]);
+                packet->ptsNs += 4000000000LL;
+                packet->dtsNs += 4000000000LL;
+                recorder.pushPacket(packet);
+                if (i == 42)
+                    check(recorder.approveEvent(1, 6000000000LL), "late approval failed");
+            }
+            recorder.finish();
+        } else if (mode == "event") {
             cfg.analysisTargetFps = 20.0;
             cfg.recordEnabled = 1;
             cfg.eventPreSec = cfg.eventPostSec = 2;
@@ -146,12 +175,13 @@ int main(int argc, char** argv) {
         writer.close();
         writer.close(); // Closing again must not repeat delivery outcomes.
         check(!writer.hasError(), "network failure killed the analysis worker");
-        const bool ready = mode == "good" || mode == "event" || mode == "jitter" || mode == "tiny" ||
+        const bool clean = mode == "good" || mode == "event" || mode == "jitter" || mode == "tiny" ||
+                           mode == "late_approval";
+        const bool ready = clean ||
                            mode == "recovery" || mode == "budget" || mode == "backlog" ||
                            mode == "ack_race" || mode == "no_keyframe";
         const bool expectedUnconfirmed = mode == "ack_lost" || mode == "conflict";
-        const unsigned losses = mode == "backlog" ? 2 :
-            (mode == "good" || mode == "event" || mode == "jitter" || mode == "tiny" ? 0 : 1);
+        const unsigned losses = mode == "backlog" ? 2 : (clean ? 0 : 1);
         check(writer.sentEvents() == (ready ? 1U : 0U), "unexpected confirmed event count");
         check(writer.lostEvents() == losses, "missing or duplicate lost event outcome");
         if (mode != "stall")

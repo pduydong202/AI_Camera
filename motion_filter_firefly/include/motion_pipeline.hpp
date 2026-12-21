@@ -52,7 +52,7 @@ class MotionPipeline {
 
     FrameResult process(const cv::Mat& gray, std::int64_t ptsNs, cv::Mat* l1Debug = nullptr,
                         cv::Mat* l2RepeatDebug = nullptr, cv::Mat* l3RainNoiseDebug = nullptr,
-                        cv::Mat* validDebug = nullptr, MotionTiming* timing = nullptr);
+                        cv::Mat* validMask = nullptr, MotionTiming* timing = nullptr);
 
     int mogHistory() const {
         return mogHistory_;

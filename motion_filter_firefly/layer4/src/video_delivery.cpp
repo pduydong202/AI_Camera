@@ -1,4 +1,5 @@
 #include "layer4/video_delivery.hpp"
+#include "http_transport.hpp"
 #include "http_upload.hpp"
 #include "log_line.hpp"
 
@@ -39,8 +40,7 @@ std::string VideoDelivery::muxerAndSink() const {
 }
 
 void VideoDelivery::startUpload(GstElement* pipeline, std::uint64_t eventId) {
-    const auto url = config_.serverUrl + "/v1/events/" + config_.deviceId + "/" +
-                     config_.cameraId + "/" + config_.sessionId + "/" + std::to_string(eventId) + ".mp4";
+    const auto url = eventUploadUrl(config_, eventId, ".mp4");
     const std::unique_ptr<GstElement, decltype(&gst_object_unref)> sink(
         gst_bin_get_by_name(GST_BIN(pipeline), "upload_sink"), gst_object_unref);
     if (!sink) throw std::runtime_error("L4 upload sink not found");

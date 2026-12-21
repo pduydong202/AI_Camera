@@ -665,11 +665,16 @@ bool GstMppSource::pullGrayFrame(GrayFrame& out) {
 
         releaseMapped();
 
-        // Expose only the resized NV12 Y plane. The Mat is a lightweight view
-        // over rgaOutputBuffer_; it remains valid until the next pullGrayFrame()
-        // call on this source, which is after the motion core finishes this frame.
+        // These views stay valid until the next pullGrayFrame(). The motion
+        // core uses Y, and the enabled AI gate can copy Y and UV on demand.
         out.image = cv::Mat(cachedAnalysisSize_.height, cachedAnalysisSize_.width, CV_8UC1,
                             rgaOutputBuffer_.data(), static_cast<std::size_t>(rgaOutputStride_));
+        if (cfg_.layer3VehicleEnabled) {
+            auto* uv = rgaOutputBuffer_.data() +
+                       static_cast<std::size_t>(rgaOutputStride_) * rgaOutputHeightStride_;
+            out.uv = cv::Mat(cachedAnalysisSize_.height / 2, cachedAnalysisSize_.width / 2,
+                             CV_8UC2, uv, static_cast<std::size_t>(rgaOutputStride_));
+        }
         out.durationNs = durationNs;
         out.ptsNs = ptsNs;
         out.sourceWidth = cachedWidth_;

@@ -35,6 +35,7 @@ struct FrameTiming {
 
 struct GrayFrame {
     cv::Mat image;
+    cv::Mat uv;
     std::int64_t ptsNs = 0;
     std::int64_t durationNs = 0;
     int sourceWidth = 0;

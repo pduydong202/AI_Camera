@@ -1,4 +1,5 @@
 #include "http_upload.hpp"
+#include "http_transport.hpp"
 #include "layer4/video_delivery.hpp"
 #include <curl/curl.h>
 #include <algorithm>
@@ -133,23 +134,14 @@ void HttpUpload::run() noexcept {
         raw = curl_slist_append(raw, "Expect:");
         raw = curl_slist_append(raw, ("Authorization: Bearer " + token_).c_str());
         const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(raw, curl_slist_free_all);
-        curl_easy_setopt(h, CURLOPT_URL, url_.c_str());
+        configureDirectHttp(h, url_);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, raw);
-        curl_easy_setopt(h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
         curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
-        curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(timeoutSec_ * 1000));
         curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, static_cast<long>(std::ceil(timeoutSec_)));
-        curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
         // Read the receiver's bounded error JSON as well as its status code.
         curl_easy_setopt(h, CURLOPT_FAILONERROR, 0L);
-#if LIBCURL_VERSION_NUM >= 0x075500
-        curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
-#else
-        curl_easy_setopt(h, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-#endif
-        curl_easy_setopt(h, CURLOPT_PROXY, ""); // Camera traffic never follows ambient proxy settings.
         curl_easy_setopt(h, CURLOPT_READFUNCTION, &HttpUpload::read);
         curl_easy_setopt(h, CURLOPT_READDATA, this);
         curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, &HttpUpload::collectResponse);

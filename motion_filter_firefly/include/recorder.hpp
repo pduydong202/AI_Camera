@@ -46,7 +46,7 @@ class AsyncClipWriter {
 
   private:
     friend class EncodedRecorder;
-    enum class MessageType { Start, Packet, Stop };
+    enum class MessageType { Start, Packet, Stop, SaveLocal };
 
     struct Message {
         MessageType type = MessageType::Packet;
@@ -58,6 +58,8 @@ class AsyncClipWriter {
     };
 
     bool enqueue(Message msg);
+    bool saveLocalClip(std::uint64_t eventId, const std::string& codec,
+                       std::vector<std::shared_ptr<EncodedPacket>> packets);
     bool registerDelivery(std::uint64_t eventId);
     void failDelivery(std::uint64_t eventId, const char* reason);
 
@@ -99,6 +101,12 @@ class EncodedRecorder {
 
     void pushPacket(const std::shared_ptr<EncodedPacket>& packet);
     void startEvent(std::uint64_t eventId, std::int64_t eventStartPtsNs);
+    // Retain bounded, keyframe-backed history until Layer 3 approves it.
+    bool stageEvent(std::uint64_t eventId, std::int64_t eventStartPtsNs);
+    bool candidateHealthy(std::uint64_t eventId) const;
+    bool approveEvent(std::uint64_t eventId, std::int64_t matchPtsNs);
+    bool saveRejectedEvent(std::uint64_t eventId, std::int64_t endPtsNs, AsyncClipWriter& writer);
+    void discardEvent(std::uint64_t eventId);
     void stopEvent(std::uint64_t eventId);
     void finish();
 
@@ -109,6 +117,9 @@ class EncodedRecorder {
   private:
     void purgeRingLocked(std::int64_t newestPtsNs);
     std::vector<std::shared_ptr<EncodedPacket>> selectPreRollLocked(std::int64_t eventPtsNs) const;
+    void clearPendingLocked();
+    void retainPendingLocked(const std::shared_ptr<EncodedPacket>& packet);
+    bool trimUploadLocked(std::int64_t matchPtsNs);
 
     Config cfg_;
     AsyncClipWriter& writer_;
@@ -123,4 +134,7 @@ class EncodedRecorder {
     std::uint64_t activeEventId_ = 0;
     std::int64_t lastForwardedPtsNs_ = -1;
     std::size_t ringBytes_ = 0;
+    std::uint64_t pendingEventId_ = 0;
+    std::size_t pendingBytes_ = 0;
+    std::vector<std::shared_ptr<EncodedPacket>> pendingPackets_;
 };

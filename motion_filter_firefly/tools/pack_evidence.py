@@ -1,6 +1,7 @@
 """Package retained logs, event tables and a bounded sample of local video."""
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,9 @@ import tarfile
 import tempfile
 from collections import defaultdict, deque
 from pathlib import Path
+
+
+EVENT_TABLE = re.compile(r"(?:events|layer3_events)\.csv(?:\.[123])?")
 
 
 def sample_clips(output, count, budget):
@@ -77,9 +81,8 @@ def package(log_dir, output, count, budget, room):
                         return None
                     return member
                 archive.add(log_dir, arcname=log_dir.name, filter=retained)
-                for event in sorted(output.rglob("events.csv*")):
-                    if event.is_file() and event.name in ("events.csv", "events.csv.1",
-                                                          "events.csv.2", "events.csv.3"):
+                for event in sorted(output.rglob("*events.csv*")):
+                    if EVENT_TABLE.fullmatch(event.name) and not event.is_symlink() and event.is_file():
                         archive.add(event, arcname=prefix + "event_tables/" +
                                     event.relative_to(output).as_posix(), recursive=False)
                 index, decodes = [], []

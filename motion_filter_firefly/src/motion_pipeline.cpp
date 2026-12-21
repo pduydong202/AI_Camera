@@ -529,8 +529,8 @@ void MotionPipeline::classifyCurrentComponents(
         result.validPixels += total;
     }
 
-    // Full VALID mask is an optional observability output only.
-    if (validMask) {
+    // Materialize accepted foreground pixels for the vehicle gate or diagnostics.
+    if (validMask && result.validPixels > 0) {
         for (int y = 0; y < labels.rows; ++y) {
             const int* lp = labels.ptr<int>(y);
             uchar* vp = validMask->ptr<uchar>(y);
@@ -546,7 +546,7 @@ void MotionPipeline::classifyCurrentComponents(
 
 FrameResult MotionPipeline::process(const cv::Mat& gray, std::int64_t ptsNs, cv::Mat* l1Debug,
                                     cv::Mat* l2RepeatDebug, cv::Mat* l3RainNoiseDebug,
-                                    cv::Mat* validDebug, MotionTiming* timing) {
+                                    cv::Mat* validMask, MotionTiming* timing) {
     MotionStageProfiler perf(timing);
     if (gray.empty() || gray.type() != CV_8UC1 || gray.size() != size_) {
         throw std::runtime_error("MotionPipeline expects CV_8UC1 at the configured analysis size");
@@ -646,7 +646,7 @@ FrameResult MotionPipeline::process(const cv::Mat& gray, std::int64_t ptsNs, cv:
     // EVENT EVIDENCE DECISION
     // ------------------------------
     classifyCurrentComponents(labels, labelCount, componentPixels, repetitiveComponents, rainPixels,
-                              result, validDebug);
+                              result, validMask);
 
     result.validRatio =
         l1.total() > 0 ? static_cast<double>(result.validPixels) / static_cast<double>(l1.total())

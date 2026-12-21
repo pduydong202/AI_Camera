@@ -11,4 +11,5 @@ read -r -a flags <<< "$(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1
 PYTHONDONTWRITEBYTECODE=1 python3 ../event_receiver/test_sender.py \
     "$temporary_dir/test_http_recorder" "$PWD/tests/fixtures/recorder_h264.mp4" "${@}"
 PYTHONDONTWRITEBYTECODE=1 python3 ../event_receiver/test_receiver.py
+PYTHONDONTWRITEBYTECODE=1 python3 ../event_receiver/test_reid.py
 PYTHONDONTWRITEBYTECODE=1 python3 ../event_receiver/test_fmp4_timing.py

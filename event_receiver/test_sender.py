@@ -55,7 +55,7 @@ def main():
     parser.add_argument("fixture")
     parser.add_argument("--keep-failed", type=Path)
     parser.add_argument("--fixture", dest="fixture_override", type=Path, help="override the 80-frame 20-fps test fixture")
-    cases = ("good", "unicode", "event", "jitter", "tiny", "reject", "remux_reject", "recovery", "budget", "stall",
+    cases = ("good", "unicode", "event", "late_approval", "jitter", "tiny", "reject", "remux_reject", "recovery", "budget", "stall",
              "recheck", "no_keyframe", "backlog", "abort", "ack_lost", "conflict", "ack_race")
     parser.add_argument("--case", choices=cases, action="append", help="run selected integration case(s)")
     args = parser.parse_args()

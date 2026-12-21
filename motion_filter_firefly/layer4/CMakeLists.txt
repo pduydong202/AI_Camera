@@ -4,7 +4,8 @@ pkg_check_modules(LAYER4_GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstrea
 
 add_library(layer4_video_delivery STATIC
   src/video_delivery.cpp
-  src/http_upload.cpp)
+  src/http_upload.cpp
+  src/snapshot_delivery.cpp)
 target_include_directories(layer4_video_delivery PUBLIC include PRIVATE ../include)
 target_compile_features(layer4_video_delivery PUBLIC cxx_std_17)
 target_link_libraries(layer4_video_delivery PRIVATE PkgConfig::LAYER4_CURL PkgConfig::LAYER4_GSTREAMER Threads::Threads)

@@ -10,12 +10,26 @@ analysis_target_fps: 20.0
 analysis_sampling_enabled: 1
 analysis_rate_burst_ms: 200
 analysis_sparse_l3_enabled: 1
+# Bật để lọc và chọn ảnh đại diện bằng YOLOv8n INT8 trên NPU.
+layer3_vehicle_enabled: 0
+layer3_model_path: "models/yolov8n-int8-rk3588.rknn"
+# Nhịp lấy mẫu tối đa cho YOLO khi có chuyển động hợp lệ.
+layer3_sample_fps: 5.0
+layer3_snapshot_enabled: 1
+layer3_save_rejected: 0
+# Re-ID chạy trên ảnh đã chọn. OSNet bên dưới dành cho người.
+layer3_person_enabled: 0
+layer3_reid_enabled: 0
+layer3_reid_model_path: "models/osnet-x0-25-msmt17-rk3588.rknn"
+layer3_reid_model_id: "osnet-x0-25-msmt17-rk3588-v1"
+layer3_reid_target: "person"
+layer3_reid_max_entries: 1024
 opencv_threads: 1
 main_cpu_list: "4-7"
 fallback_fps: 30.0
 startup_warmup_sec: 2.0
 
-# L1/L2/L3: khai bao ro cac gia tri truoc day la hang so/default.
+# L1/L2/L3 ở đây là ba bước lọc chuyển động của IDAL L2. AI dùng khóa layer3_*.
 # Giu 3x3 va 8 bit Otsu nhu thuat toan da doi chieu; khong tu dong nang 16 bit.
 l1_history_frames: 500
 l1_var_threshold: 16.0
@@ -91,7 +105,7 @@ rtsp_retry_multiplier: 2.0
 # Tan suat thong bao/thu so do va gioi han clip mau trong goi evidence.
 # 0 clip hoac 0 MiB: khong sao chep clip mau; video goc van nam trong output.
 status_interval_sec: 10
-system_sample_interval_sec: 60
+system_sample_interval_sec: 5
 affinity_snapshot_after_sec: 15
 launcher_poll_ms: 1000
 evidence_sample_clip_count: 2

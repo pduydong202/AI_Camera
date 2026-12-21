@@ -32,6 +32,8 @@ int main() {
         check(waiting.wallMs - waiting.cpuMs >= 10.0, "wall time conflated with CPU time");
         check(busy.wallMs >= 15.0 && std::isfinite(busy.cpuMs) && busy.cpuMs > 0.0,
               "busy interval CPU time unavailable");
+        if (busy.cpuMs > busy.wallMs + 1.0)
+            std::cerr << "busy cpu_ms=" << busy.cpuMs << " elapsed_ms=" << busy.wallMs << '\n';
         check(busy.cpuMs <= busy.wallMs + 1.0, "thread CPU exceeded elapsed interval");
         check(timing.stages[static_cast<std::size_t>(MotionStage::L3)].wallMs == 0.0,
               "unmeasured stage contained stale samples");

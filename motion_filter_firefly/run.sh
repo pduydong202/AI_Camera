@@ -50,6 +50,16 @@ base_output=$("$binary" --output-root "$config_file")
 runtime_settings=$("$binary" --runtime-settings "$config_file")
 declare -A settings=()
 while IFS=$'\t' read -r key value; do settings[$key]=$value; done <<< "$runtime_settings"
+layer3_model=${settings[layer3_model_path]:-}
+if [[ ${settings[layer3_vehicle_enabled]:-0} == 1 && ! -r $layer3_model ]]; then
+    printf 'Layer 3 RKNN model is missing or unreadable. Check layer3_model_path.\n' >&2
+    exit 1
+fi
+reid_model=${settings[layer3_reid_model_path]:-}
+if [[ ${settings[layer3_reid_enabled]:-0} == 1 && ! -r $reid_model ]]; then
+    printf 'Layer 3 Re-ID model is missing or unreadable. Check layer3_reid_model_path.\n' >&2
+    exit 1
+fi
 if [[ ${settings[record_enabled]:-0} == 1 && ${settings[record_destination]:-file} == http ]]; then
     for name in "${settings[record_server_url_env]}" "${settings[record_token_env]}"; do
         [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -n ${env_values[$name]:-} ]] || {
@@ -110,8 +120,15 @@ printf '%s\n' "$inventory" > "$log_dir/camera_inventory.tsv"
 printf 'run_id=%s\ncameras=%s\nseconds=%s\n' "$tag" "${#ids[@]}" "$duration" > "$log_dir/run.txt"
 sha256sum src/*.cpp include/*.hpp layer4/src/*.cpp layer4/src/*.hpp layer4/include/layer4/*.hpp \
     > "$log_dir/source_sha256.txt"
+if [[ ${settings[layer3_vehicle_enabled]:-0} == 1 ]]; then
+    sha256sum layer3/src/*.cpp layer3/include/layer3/*.hpp >> "$log_dir/source_sha256.txt"
+    sha256sum -- "$layer3_model" > "$log_dir/layer3_model_sha256.txt"
+fi
+if [[ ${settings[layer3_reid_enabled]:-0} == 1 ]]; then
+    sha256sum -- "$reid_model" > "$log_dir/layer3_reid_model_sha256.txt"
+fi
 sha256sum run.sh tools/{system_snapshot,collect,summarize,log_segments}.sh \
-    tools/{camera_logs,diagnostic_retention,summarize_rss,summarize_delivery,pack_evidence}.py \
+    tools/{camera_logs,diagnostic_retention,summarize_rss,summarize_delivery,summarize_layer3,pack_evidence}.py \
     > "$log_dir/script_sha256.txt"
 sha256sum -- "$binary" > "$log_dir/binary_sha256.txt"
 date -Ins > "$log_dir/date.txt"
@@ -194,7 +211,7 @@ python3 tools/camera_logs.py "$log_dir" "$runtime_dir" "${settings[rtsp_stall_ti
 logger_pid=$!
 for i in "${!ids[@]}"; do
     ((stopping==0)) || break
-    MOTION_RUN_ID="$tag" MOTION_LAUNCHER_PID="$$" MOTION_LOG_DIR="$log_dir" \
+    MOTION_RUN_ID="$tag" MOTION_LAUNCHER_PID="$$" MOTION_LOG_DIR="$log_dir" MOTION_L3_CORE_INDEX="$((i%3))" \
         stdbuf -oL -eL "$binary" "${urls[$i]}" "$config_file" "${ids[$i]}" "${codecs[$i]}" "${gops[$i]}" \
         > "$runtime_dir/${ids[$i]}.fifo" 2>&1 9>&- &
     pids+=("$!")
@@ -202,6 +219,8 @@ for i in "${!ids[@]}"; do
     printf '%s\t%s\n' "$!" "${ids[$i]}" >> "$log_dir/supervisors.tsv"
 done
 started=$SECONDS
+last_retention=0  # Already checked before starting the workers.
+readonly retention_interval_sec=60
 last_status=-${settings[status_interval_sec]}
 last_sample=-${settings[system_sample_interval_sec]}
 snapshot_done=0
@@ -224,13 +243,16 @@ while ((stopping==0)); do
         failed=1; break
     fi
     if ((duration>0 && elapsed>=duration)); then break; fi
-    if ((elapsed-last_sample>=settings[system_sample_interval_sec])); then
+    if ((elapsed-last_retention>=retention_interval_sec)); then
+        last_retention=$elapsed
         if ! python3 tools/diagnostic_retention.py "$log_dir" "$run_output"; then
             ((stopping==0)) || break
-            printf '[RUN] Diagnostic storage check failed, retrying at next sample.\n' >&2
+            printf '[RUN] Diagnostic storage check failed, retrying in 60s.\n' >&2
             touch -- "$log_dir/.low_space" || true
         fi
         ((stopping==0)) || break
+    fi
+    if ((elapsed-last_sample>=settings[system_sample_interval_sec])); then
         sample_system "$elapsed"
         last_sample=$elapsed
     fi

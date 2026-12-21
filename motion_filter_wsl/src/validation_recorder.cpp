@@ -24,10 +24,15 @@ void ValidationRecorder::pushFrame(const cv::Mat& a, const cv::Mat& b, const cv:
     if (fw) { Msg m; m.type = Type::Frame; m.id = id; m.frame = std::move(f); q_.push(std::move(m)); }
 }
 std::vector<std::shared_ptr<LayerFrame>> ValidationRecorder::selectPre(std::int64_t start) const {
-    std::vector<std::shared_ptr<LayerFrame>> o; if (ring_.empty()) return o;
+    if (ring_.empty())
+        return {};
     const auto target = start - static_cast<std::int64_t>(cfg_.eventPreSec * 1e9);
-    std::size_t i = 0; while (i < ring_.size() && ring_[i]->ptsNs < target) ++i; if (i >= ring_.size()) i = ring_.size() - 1;
-    for (; i < ring_.size(); ++i) o.push_back(ring_[i]); return o;
+    auto first = std::find_if(ring_.begin(), ring_.end(), [target](const auto& frame) {
+        return frame->ptsNs >= target;
+    });
+    if (first == ring_.end())
+        --first;
+    return {first, ring_.end()};
 }
 void ValidationRecorder::startEvent(std::uint64_t id, std::int64_t pts) { if (!enabled()) return; Msg m; { std::lock_guard<std::mutex> l(mu_); if (active_) return; m.type = Type::Start; m.id = id; m.pre = selectPre(pts); active_ = true; activeId_ = id; } q_.push(std::move(m)); }
 void ValidationRecorder::stopEvent(std::uint64_t id) { if (!enabled()) return; { std::lock_guard<std::mutex> l(mu_); if (!active_ || activeId_ != id) return; active_ = false; activeId_ = 0; } Msg m; m.type = Type::Stop; m.id = id; q_.push(std::move(m)); }

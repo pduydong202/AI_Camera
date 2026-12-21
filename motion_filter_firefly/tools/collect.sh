@@ -35,7 +35,18 @@ if ((${#segments[@]})); then
     awk -F, 'FNR>1 {
         if(!($2 in lo)||$3<lo[$2])lo[$2]=$3
         if(!($2 in hi)||$3>hi[$2])hi[$2]=$3
-    } END {for(metric in lo)printf "%s min=%.0f max=%.0f\n",metric,lo[metric],hi[metric]}' \
+        if ($2 ~ /^npu_core[0-2]_pct$/) {
+            npu_sum[$2]+=$3
+            npu_samples[$2]++
+        }
+    } END {
+        for(metric in lo) {
+            printf "%s min=%.0f max=%.0f",metric,lo[metric],hi[metric]
+            if(metric in npu_samples)
+                printf " mean=%.2f samples=%d",npu_sum[metric]/npu_samples[metric],npu_samples[metric]
+            printf "\n"
+        }
+    }' \
         "${segments[@]}" | sort >> "$log_dir/system_summary.txt"
 fi
 printf 'camera,session,file,size_bytes,codec,width,height,frames,duration,probe_ok\n' > "$log_dir/clip_inventory.csv"
@@ -86,10 +97,26 @@ if ((${#segments[@]})); then
     python3 tools/summarize_rss.py "$log_dir" | tee -a "$log_dir/run_health.txt"
 fi
 delivery_args=("$log_dir")
+layer3_args=("$log_dir" "$run_output")
 if [[ ${settings[record_enabled]:-0} == 1 && ${settings[record_destination]:-file} == http ]]; then
-    delivery_args+=("$run_output")
+    # Without a gate, each recorded motion event is expected to reach L4. With
+    # the gate, correlate only approved IDs in the Layer 3 report below.
+    if [[ ${settings[layer3_vehicle_enabled]:-0} != 1 ]]; then
+        delivery_args+=("$run_output")
+    fi
+else
+    layer3_args+=(--skip-delivery)
 fi
 python3 -B tools/summarize_delivery.py "${delivery_args[@]}" | tee -a "$log_dir/run_health.txt"
+if [[ ${settings[layer3_vehicle_enabled]:-0} == 1 ]]; then
+    if [[ ${settings[layer3_save_rejected]:-0} == 1 ]]; then
+        layer3_args+=(--check-rejected-clips)
+        if [[ ${settings[layer3_archive_insufficient]:-0} == 1 ]]; then
+            layer3_args+=(--check-insufficient-clips)
+        fi
+    fi
+    python3 -B tools/summarize_layer3.py "${layer3_args[@]}" | tee -a "$log_dir/run_health.txt"
+fi
 if ((evidence)); then
     archive_room=$(python3 tools/diagnostic_retention.py --archive-room "$log_dir" "$run_output")
     python3 tools/pack_evidence.py "$log_dir" "$run_output" "${settings[evidence_sample_clip_count]}" \
