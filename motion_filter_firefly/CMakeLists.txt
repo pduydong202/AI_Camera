@@ -23,6 +23,7 @@ endif()
 add_executable(motion_filter
   src/main.cpp
   src/config.cpp
+  src/resource_governor.cpp
   src/gst_mpp_source.cpp
   src/motion_pipeline.cpp
   src/event_manager.cpp

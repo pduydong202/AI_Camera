@@ -38,6 +38,13 @@ int main(int argc, char** argv) {
         require(cv::countNonZero(rawMask) == 1, "YAML kernel=1 must keep isolated foreground");
         require(cv::countNonZero(openedMask) == 0,
                 "Default kernel=3 must remove isolated foreground");
+        const int originalThreshold = noOpening.tawlTemporalFrames();
+        noOpening.setAnalysisFps(5.0);
+        require(noOpening.tawlTemporalFrames() == 1, "TAWL did not follow the reduced FPS");
+        noOpening.process(dot, 250000000, &rawMask);
+        require(cv::countNonZero(rawMask) == 1, "rate change reset MOG2 history");
+        noOpening.setAnalysisFps(20.0);
+        require(noOpening.tawlTemporalFrames() == originalThreshold, "TAWL failed to recover");
 
         cfg.l1HistoryFrames = 37;
         cfg.l2HistoryFrames = 0;

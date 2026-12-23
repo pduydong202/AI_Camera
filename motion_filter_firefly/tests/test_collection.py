@@ -72,6 +72,26 @@ class CollectionTest(unittest.TestCase):
             self.assertIn("sessions_with_frames=1", health)
             self.assertIn("DELIVERY_CHECK events=0", health)
 
+    def test_collect_governor_across_rotated_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs, output = Path(tmp) / "logs", Path(tmp) / "output"
+            cameras = logs / "cameras"
+            cameras.mkdir(parents=True)
+            output.mkdir()
+            (logs / "runtime_settings.tsv").write_text("startup_warmup_sec\t2\n")
+            (cameras / "cam01.log.1").write_text(
+                "[GOVERNOR] soc_c=nan ram_pct=92.50 cut_pct=65 analysis_target_fps=7.00 "
+                "layer3_sample_fps=2.00 trim=released\n")
+            (cameras / "cam01.log").write_text(
+                "[GOVERNOR] soc_c=70.00 ram_pct=86.00 cut_pct=50 analysis_target_fps=10.00 "
+                "layer3_sample_fps=2.50 trim=unchanged\n"
+                "[GOVERNOR] soc_c=65.00 ram_pct=70.00 cut_pct=0 analysis_target_fps=20.00 "
+                "layer3_sample_fps=5.00 trim=none\n")
+            health = self.collect_with_open_stdin(logs, output)
+            self.assertIn("cam01.log governor_max_cut_pct=65 min_analysis_target_fps=7.00 "
+                          "min_layer3_sample_fps=2.00 trim_attempts=2 trim_released=1 "
+                          "soc_missing=1 ram_missing=0", health)
+
     def test_collect_rotated_metrics_without_camera_logs(self):
         with tempfile.TemporaryDirectory() as tmp:
             logs, output = Path(tmp) / "logs", Path(tmp) / "output"

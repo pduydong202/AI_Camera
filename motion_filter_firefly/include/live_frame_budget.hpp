@@ -13,8 +13,20 @@
 class LiveFrameBudget {
   public:
     LiveFrameBudget(double targetFps, int queueFrames, int extraBurstMs = 0)
-        : rate_(targetFps), capacity_(capacityFor(targetFps, queueFrames, extraBurstMs)),
+        : queueFrames_(queueFrames), extraBurstMs_(extraBurstMs),
+          rate_(targetFps), capacity_(capacityFor(targetFps, queueFrames, extraBurstMs)),
           tokens_(capacity_) {}
+
+    void setTargetFps(double targetFps) {
+        if (targetFps == rate_)
+            return;
+        capacity_ = capacityFor(targetFps, queueFrames_, extraBurstMs_);
+        // Discard surplus burst credit on a cut. Raising the rate never mints
+        // fresh tokens, even if the governor changes its mind every sample.
+        if (targetFps < rate_)
+            tokens_ = std::min(tokens_, 1.0L);
+        rate_ = targetFps;
+    }
 
     int burstFrames() const {
         return static_cast<int>(capacity_);
@@ -57,6 +69,8 @@ class LiveFrameBudget {
         return frames;
     }
 
+    int queueFrames_;
+    int extraBurstMs_;
     long double rate_;
     long double capacity_;
     long double tokens_;

@@ -88,7 +88,24 @@ while IFS= read -r -d '' path; do ((partial_count+=1)); printf '%s\n' "${path#"$
             /\[WATCH\] forced_kill / {forced++}
             /\[ERROR\]/ {errors++}
             /mpp_frame_deinit/ {mpp++}
-            END {printf "%s attempts=%d sessions_with_frames=%d forced_kills=%d app_errors=%d mpp_deinit_lines=%d\n",camera,attempts,sessions,forced,errors,mpp}
+            /^\[GOVERNOR\] / {
+                for (key in v) delete v[key]
+                for (i=2; i<=NF; ++i) if (split($i,pair,"=")==2) v[pair[1]]=pair[2]
+                if (!("cut_pct" in v) || !("analysis_target_fps" in v) || !("layer3_sample_fps" in v)) next
+                if (!seen || v["analysis_target_fps"]+0 < min_fps) min_fps=v["analysis_target_fps"]+0
+                if (!seen || v["layer3_sample_fps"]+0 < min_l3) min_l3=v["layer3_sample_fps"]+0
+                seen=1
+                if (v["cut_pct"]+0 > peak) peak=v["cut_pct"]+0
+                if (v["trim"]=="released" || v["trim"]=="unchanged") trims++
+                if (v["trim"]=="released") released++
+                if (v["soc_c"]=="nan") soc_missing=1
+                if (v["ram_pct"]=="nan") ram_missing=1
+            }
+            END {
+                printf "%s attempts=%d sessions_with_frames=%d forced_kills=%d app_errors=%d mpp_deinit_lines=%d\n",camera,attempts,sessions,forced,errors,mpp
+                if (seen)
+                    printf "%s governor_max_cut_pct=%d min_analysis_target_fps=%.2f min_layer3_sample_fps=%.2f trim_attempts=%d trim_released=%d soc_missing=%d ram_missing=%d\n",camera,peak,min_fps,min_l3,trims,released,soc_missing,ram_missing
+            }
         ' "${segments[@]}"
     done
 } | tee "$log_dir/run_health.txt"

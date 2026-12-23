@@ -10,6 +10,10 @@ analysis_target_fps: 20.0
 analysis_sampling_enabled: 1
 analysis_rate_burst_ms: 200
 analysis_sparse_l3_enabled: 1
+# Layer 0 đọc SoC và RAM mỗi 500 ms trên RTSP. FPS cấu hình là mức trần.
+governor_enabled: 1
+governor_soc_limit_c: 75.0
+governor_ram_limit_pct: 85.0
 # Bật để lọc và chọn ảnh đại diện bằng YOLOv8n INT8 trên NPU.
 layer3_vehicle_enabled: 0
 layer3_model_path: "models/yolov8n-int8-rk3588.rknn"

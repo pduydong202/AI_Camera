@@ -175,11 +175,24 @@ int main(int argc, char** argv) {
             gate.startEvent(5, 900000000);
             gate.observeFrame(900000000, wideY, wideUV, split, cv::countNonZero(split));
             gate.stopEvent(5, 1000000000);
+            require(detectorCalls == 6, "Noise below 16 pixels triggered another inference");
+            gate.startEvent(6, 1100000000);
+            gate.observeFrame(1100000000, y, uv, motion, 16);
+            waitUntilCalled(7);
+            gate.setSampleFps(2.0);
+            for (int frame = 1; frame <= 8; ++frame) {
+                gate.observeFrame(1100000000 + frame * 50000000, y, uv, motion, 16);
+                std::this_thread::sleep_for(5ms);
+            }
+            gate.setSampleFps(5.0);
+            gate.observeFrame(1550000000, y, uv, motion, 16);
+            gate.stopEvent(6, 1600000000);
         }
         const auto table = eventTable(output);
         require(table.find("4,approved,vehicle_overlaps_motion,1\n") != std::string::npos,
                 "Full-frame retry did not recover the second motion region as one sample");
-        require(detectorCalls == 6, "Noise below 16 pixels triggered another inference");
+        require(detectorCalls == 8 && table.find("6,insufficient,too_few_inferences,2\n") != std::string::npos,
+                "Dynamic Layer 3 interval lost the last sample or ignored recovery");
         require(table.find("1,approved,vehicle_overlaps_motion,1\n") != std::string::npos,
                 "Empty mask consumed the sampling slot or stop discarded the last match");
         require(table.find("2,insufficient,inference_timeout,0\n") != std::string::npos,

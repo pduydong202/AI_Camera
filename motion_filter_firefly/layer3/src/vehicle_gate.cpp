@@ -56,8 +56,8 @@ std::vector<std::uint8_t> encodeSnapshot(const cv::Mat& rgb) {
 } // namespace
 
 VehicleGate::VehicleGate(const Config& cfg, EncodedRecorder& recorder, int coreIndex)
-    : recorder_(recorder), camera_(cfg.recordCameraId), session_(cfg.recordSessionId),
-      intervalNs_(static_cast<std::int64_t>(1e9 / cfg.layer3SampleFps)) {
+    : recorder_(recorder), camera_(cfg.recordCameraId), session_(cfg.recordSessionId) {
+    setSampleFps(cfg.layer3SampleFps);
 #ifndef MOTION_LAYER3_RKNN
     (void)coreIndex;
     throw std::runtime_error("Layer 3 requires a build with MOTION_LAYER3_RKNN=ON");
@@ -200,10 +200,16 @@ VehicleGate::~VehicleGate() {
     }
 }
 
+void VehicleGate::setSampleFps(double fps) {
+    if (!(fps >= 2.0 && fps <= 10.0))
+        throw std::invalid_argument("Layer 3 sampling rate must be in [2,10]");
+    intervalNs_ = static_cast<std::int64_t>(1e9 / fps);
+}
+
 void VehicleGate::startEvent(std::uint64_t eventId, std::int64_t startPts) {
     eventId_ = eventId;
     inferred_ = 0;
-    nextSamplePts_ = startPts;
+    lastSamplePts_.reset();
     undecided_ = true;
     collectingSnapshot_ = false;
     bestSnapshot_.reset();
@@ -269,7 +275,8 @@ void VehicleGate::observeFrame(std::int64_t pts, const cv::Mat& y, const cv::Mat
         return;
     const bool finishSnapshot = collectingSnapshot_ &&
         (snapshotSamplesRemaining_ == 0 || pts > snapshotDeadlinePts_);
-    if (!finishSnapshot && (pts < nextSamplePts_ || validPixels < minimumBoxMotionPixels))
+    const bool tooSoon = lastSamplePts_ && pts - *lastSamplePts_ < intervalNs_;
+    if (!finishSnapshot && (tooSoon || validPixels < minimumBoxMotionPixels))
         return;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -286,7 +293,7 @@ void VehicleGate::observeFrame(std::int64_t pts, const cv::Mat& y, const cv::Mat
     }
     if (collectingSnapshot_)
         --snapshotSamplesRemaining_;
-    nextSamplePts_ = pts + intervalNs_;
+    lastSamplePts_ = pts;
     available_.notify_one();
 }
 

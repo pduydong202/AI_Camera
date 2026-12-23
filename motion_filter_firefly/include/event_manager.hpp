@@ -15,6 +15,7 @@ class EventManager {
     explicit EventManager(const Settings& cfg, double sourceFps = 0.0)
         : EventManager(cfg.eventPostSec, cfg.analysisTargetFps, sourceFps) {}
 
+    void setAnalysisFps(double fps);
     std::optional<EventSignal> process(bool motion, std::int64_t ptsNs, std::int64_t durationNs);
     std::optional<EventSignal> finish(std::int64_t lastEndPtsNs);
 

@@ -147,12 +147,15 @@ Config loadConfig(const std::string& path) {
     R("evidence_sample_clip_count", evidenceSampleClipCount);
     R("evidence_sample_max_mib", evidenceSampleMaxMiB);
 #undef R
-    // Older configurations can omit Layer 3 settings.
+    // Older configurations can omit Layer 0 and Layer 3 settings.
 #define OPTIONAL(k, f)                             \
     do {                                           \
         allowed.insert(k);                         \
         if (!fs[k].empty()) read(fs.root(), k, c.f); \
     } while (false)
+    OPTIONAL("governor_enabled", governorEnabled);
+    OPTIONAL("governor_soc_limit_c", governorSocLimitC);
+    OPTIONAL("governor_ram_limit_pct", governorRamLimitPct);
     OPTIONAL("layer3_vehicle_enabled", layer3VehicleEnabled);
     OPTIONAL("layer3_save_rejected", layer3SaveRejected);
     OPTIONAL("layer3_snapshot_enabled", layer3SnapshotEnabled);
@@ -171,6 +174,11 @@ Config loadConfig(const std::string& path) {
     positive("analysis_max_width", c.analysisMaxWidth);
     positive("analysis_max_height", c.analysisMaxHeight);
     positive("analysis_target_fps", c.analysisTargetFps);
+    // Each limit needs room for the three-unit recovery band.
+    if (!(c.governorSocLimitC > 3 && c.governorSocLimitC <= 125))
+        throw std::runtime_error("governor_soc_limit_c must be in (3,125]");
+    if (!(c.governorRamLimitPct > 3 && c.governorRamLimitPct < 100))
+        throw std::runtime_error("governor_ram_limit_pct must be in (3,100)");
     positive("layer3_sample_fps", c.layer3SampleFps);
     if (c.layer3VehicleEnabled &&
         (!c.recordEnabled || c.layer3ModelPath.empty() ||
@@ -297,6 +305,7 @@ Config loadConfig(const std::string& path) {
 #define F(k, f) flag(k, c.f)
     F("analysis_allow_upscale", analysisAllowUpscale);
     F("analysis_sampling_enabled", analysisSamplingEnabled);
+    F("governor_enabled", governorEnabled);
     F("analysis_sparse_l3_enabled", analysisSparseL3Enabled);
     F("layer3_vehicle_enabled", layer3VehicleEnabled);
     F("layer3_save_rejected", layer3SaveRejected);
@@ -328,6 +337,9 @@ void writeRuntimeSettings(const Config& c, std::ostream& output) {
     S("status_interval_sec", statusIntervalSec);
     S("rtsp_stall_timeout_sec", rtspStallTimeoutSec);
     S("system_sample_interval_sec", systemSampleIntervalSec);
+    S("governor_enabled", governorEnabled);
+    S("governor_soc_limit_c", governorSocLimitC);
+    S("governor_ram_limit_pct", governorRamLimitPct);
     S("affinity_snapshot_after_sec", affinitySnapshotAfterSec);
     S("launcher_poll_ms", launcherPollMs);
     S("evidence_sample_clip_count", evidenceSampleClipCount);

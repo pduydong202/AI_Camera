@@ -4,6 +4,7 @@
 #include "live_frame_budget.hpp"
 #include "pts_diagnostics.hpp"
 #include "recorder.hpp"
+#include "resource_governor.hpp"
 #include "source_timeline.hpp"
 #include "startup_keyframe_gate.hpp"
 
@@ -41,6 +42,7 @@ struct GrayFrame {
     int sourceWidth = 0;
     int sourceHeight = 0;
     double fps = 0.0;
+    layer0::Rates rates{};
     FrameTiming timing;
 };
 
@@ -83,6 +85,11 @@ class GstMppSource {
         return liveBudget_.burstFrames();
     }
 
+    // Analysis thread only. Includes decoded frames skipped before map/RGA.
+    std::int64_t lastDecodedEndNs() const {
+        return lastDecodedEndNs_;
+    }
+
     bool hasError() const {
         return hasError_.load();
     }
@@ -122,6 +129,7 @@ class GstMppSource {
     std::string codec_;
     bool isRtsp_ = false;
     LiveFrameBudget liveBudget_;
+    std::atomic<int> governorCutPct_{0};
     std::string pipelineText_;
 
     void* pipeline_ = nullptr;
@@ -151,6 +159,7 @@ class GstMppSource {
     std::string errorMessage_;
 
     std::int64_t lastAnalysisPtsNs_ = -1;
+    std::int64_t lastDecodedEndNs_ = 0;
     std::int64_t nextAnalysisDuePtsNs_ = -1;
     std::int64_t lastEncodedPtsNs_ = -1;
     PtsDiagnosticsTracker analysisPtsTracker_;

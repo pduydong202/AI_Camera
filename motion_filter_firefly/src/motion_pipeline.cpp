@@ -16,11 +16,6 @@ constexpr double NS_PER_SEC = 1e9;
 
 MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Size& analysisSize)
     : cfg_(cfg), size_(analysisSize) {
-    analysisFps_ = std::min(sourceFps, cfg_.analysisTargetFps);
-    if (!(analysisFps_ > 0.0)) {
-        analysisFps_ = cfg_.analysisTargetFps;
-    }
-
     // L1 remains a broad candidate generator. Defaults are explicit in YAML.
     if (cfg_.l1OpenclEnabled) {
         cv::ocl::setUseOpenCL(true);
@@ -39,7 +34,7 @@ MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Si
         cv::MORPH_RECT, cv::Size(cfg_.l1OpenKernelSize, cfg_.l1OpenKernelSize));
 
     // TAWL thresholds follow the configured analysis rate and frame width.
-    taFrames_ = std::max(1, static_cast<int>(std::ceil(cfg_.tawlTemporalFpsRatio * analysisFps_)));
+    setAnalysisFps(sourceFps);
     widthThresholdPx_ =
         std::max(1, static_cast<int>(std::ceil(cfg_.tawlWidthFrameRatio * size_.width)));
 
@@ -66,6 +61,11 @@ MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Si
     temporalAge_ = cv::Mat::zeros(size_, CV_16U);
     pixelNeighborhood_ =
         cv::Mat::ones(cfg_.l3LocationNeighborhoodSize, cfg_.l3LocationNeighborhoodSize, CV_8U);
+}
+
+void MotionPipeline::setAnalysisFps(double fps) {
+    const double effective = fps > 0 ? std::min(fps, cfg_.analysisTargetFps) : cfg_.analysisTargetFps;
+    taFrames_ = std::max(1, static_cast<int>(std::ceil(cfg_.tawlTemporalFpsRatio * effective)));
 }
 
 cv::Mat MotionPipeline::poolForegroundDensity(const cv::Mat& l1Mask) const {

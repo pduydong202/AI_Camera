@@ -16,6 +16,10 @@ struct Config {
     // Additional bounded live-rate credit, independent of decoded queue size.
     // All configuration keys are explicit in config.yaml.
     int analysisRateBurstMs = 0;
+    // Layer 0 controls live sampling only. Rates above remain the upper bounds.
+    int governorEnabled = 1;
+    double governorSocLimitC = 75.0;
+    double governorRamLimitPct = 85.0;
     // Optional implementation optimization; no new detection threshold.
     int analysisSparseL3Enabled = 0;
     int layer3VehicleEnabled = 0;

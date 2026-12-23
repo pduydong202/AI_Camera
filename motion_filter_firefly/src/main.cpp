@@ -488,6 +488,7 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(std::min(2.0, cfg.rtspStallTimeoutSec / 3.0)));
         auto nextHeartbeat = wallStart;
         GrayFrame frame;
+        layer0::Rates appliedRates = layer0::ratesFor(cfg, 0);
         const bool measure = cfg.perfStatsEnabled != 0;
         const bool measureBandwidth = source.isRtsp();
         auto bandwidthStart = wallStart;
@@ -548,7 +549,8 @@ int main(int argc, char** argv) {
             if (writer.hasError())
                 throw std::runtime_error(writer.errorMessage());
             if (!motion) {
-                motion = std::make_unique<MotionPipeline>(cfg, frame.fps, frame.image.size());
+                const double initialFps = std::min(frame.fps, frame.rates.analysisFps);
+                motion = std::make_unique<MotionPipeline>(cfg, initialFps, frame.image.size());
                 if (l2Capture) {
                     try {
                         l2capture::Header h;
@@ -570,7 +572,8 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                events = std::make_unique<EventManager>(cfg, frame.fps);
+                events = std::make_unique<EventManager>(cfg, initialFps);
+                appliedRates.analysisFps = frame.rates.analysisFps;
                 if (cfg.validationEnabled != 0) {
                     eventMasks = std::make_unique<ValidationRecorder>(
                         cfg, std::min(frame.fps, cfg.analysisTargetFps), frame.image.size());
@@ -594,6 +597,14 @@ int main(int argc, char** argv) {
                     << "[AFFINITY] main_pid=" << getpid() << " cpus=" << allowedCpus() << '\n';
             }
 
+            if (frame.rates.analysisFps != appliedRates.analysisFps) {
+                const double fps = std::min(frame.fps, frame.rates.analysisFps);
+                motion->setAnalysisFps(fps);
+                events->setAnalysisFps(fps);
+            }
+            if (vehicleGate && frame.rates.layer3Fps != appliedRates.layer3Fps)
+                vehicleGate->setSampleFps(frame.rates.layer3Fps);
+            appliedRates = frame.rates;
             if (firstPts < 0)
                 firstPts = frame.ptsNs;
             lastPts = frame.ptsNs;
@@ -844,7 +855,11 @@ int main(int argc, char** argv) {
             progress.fatal();
         packetThread.quiesce();
         if (events) {
-            const auto endPts = lastPts + std::max<std::int64_t>(0, lastDur);
+            // A live session may end between analysis samples. Include the
+            // decoded tail when closing an active event and its diagnostic clip.
+            const auto endPts = source.isRtsp()
+                ? source.lastDecodedEndNs()
+                : lastPts + std::max<std::int64_t>(0, lastDur);
             if (auto signal = events->finish(endPts)) {
                 const auto st =
                     starts.count(signal->eventId) ? starts[signal->eventId] : signal->ptsNs;

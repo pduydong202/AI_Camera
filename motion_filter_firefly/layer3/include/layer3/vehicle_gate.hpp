@@ -30,6 +30,7 @@ class VehicleGate {
     ~VehicleGate();
 
     void startEvent(std::uint64_t eventId, std::int64_t startPts);
+    void setSampleFps(double fps);
     void observeFrame(std::int64_t pts, const cv::Mat& y, const cv::Mat& uv,
                       const cv::Mat& validMotionMask, int validPixels);
     void stopEvent(std::uint64_t eventId, std::int64_t endPtsNs);
@@ -74,7 +75,7 @@ class VehicleGate {
     std::unique_ptr<SnapshotReId> snapshotReId_;
 #endif
     std::int64_t intervalNs_;
-    std::int64_t nextSamplePts_ = 0;
+    std::optional<std::int64_t> lastSamplePts_;
     std::uint64_t eventId_ = 0;
     unsigned inferred_ = 0;
     bool undecided_ = false;

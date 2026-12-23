@@ -47,6 +47,14 @@ int main() {
         EventManager slowSource(cfg, 5.0);
         require(!slowSource.process(true, 0, 200 * ms), "slow source opened on one frame");
         verify(slowSource.process(true, 200 * ms, 200 * ms), EventSignal::Type::Start, 1, 0);
+        EventManager adaptive(cfg, 25.0);
+        require(!adaptive.process(true, 0, 40 * ms), "one pulse opened an event");
+        adaptive.setAnalysisFps(5.0);
+        verify(adaptive.process(true, 200 * ms, 40 * ms), EventSignal::Type::Start, 1, 0);
+        adaptive.setAnalysisFps(20.0);
+        verify(adaptive.process(false, 400 * ms, 40 * ms), EventSignal::Type::Stop, 1, 440 * ms);
+        require(!adaptive.process(true, 500 * ms, 40 * ms) &&
+                !adaptive.process(true, 700 * ms, 40 * ms), "restored window retained slow rate");
         std::cout << "PASS: single-frame pulses, timestamp window, pre/post-roll and slow source\n";
         return 0;
     } catch (const std::exception& error) {

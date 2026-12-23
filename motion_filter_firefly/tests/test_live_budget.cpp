@@ -86,6 +86,21 @@ void testIdleAndClockRollback() {
     check(budget.allow(0), "reset did not restore initial state");
 }
 
+void testRateChange() {
+    LiveFrameBudget budget(20.0, 8, 200);
+    budget.setTargetFps(5.0);
+    check(budget.burstFrames() == 9, "burst did not scale with the live rate");
+    check(budget.allow(0) && !budget.allow(0), "rate cut retained excess burst credit");
+    check(!budget.allow(NS / 10), "old rate still active");
+    budget.setTargetFps(20.0);
+    check(!budget.allow(NS / 10) && budget.burstFrames() == 12, "recovery reset the bucket");
+    check(budget.allow(NS / 8), "rate change discarded partial frame credit");
+    for (int i = 0; i < 20; ++i) {
+        budget.setTargetFps(i % 2 ? 20.0 : 5.0);
+        check(!budget.allow(NS / 8), "reconfiguration minted tokens");
+    }
+}
+
 void testInvalidConfiguration() {
     for (double rate : {0.0, -1.0, std::numeric_limits<double>::infinity(),
                         std::numeric_limits<double>::quiet_NaN()}) {
@@ -150,6 +165,7 @@ int main() {
         testHigherInputRate(60, 20.0, 200);
         testHigherInputRate(30, 12.5, 200);
         testIdleAndClockRollback();
+        testRateChange();
         testInvalidConfiguration();
         testReportingStatistics();
         std::cout << "PASS: live rate budget and latency statistics\n";

@@ -16,6 +16,25 @@ bash run.sh --seconds 180
 
 `--dry-run` chỉ kiểm tra kế hoạch. Bỏ `--seconds` để chạy đến khi nhấn Ctrl+C.
 
+## Layer 0 · Điều tiết tài nguyên
+
+Mặc định mỗi tiến trình RTSP đọc `soc-thermal` và `/proc/meminfo` mỗi 500 ms, kể cả khi chưa có khung hình mới. RAM đã dùng tính theo `100 × (MemTotal − MemAvailable) / MemTotal`. Chu kỳ này độc lập với `system_sample_interval_sec` và `perf_stats_enabled`. Đặt `governor_enabled: 0` để tắt. Cấu hình cũ thiếu các khóa này dùng giá trị mặc định.
+
+- Khi SoC vượt `governor_soc_limit_c` (75 °C) hoặc RAM vượt `governor_ram_limit_pct` (85%), Layer 0 giảm ngay ít nhất 10% ngân sách FPS. EWMA làm mượt từng tín hiệu, CUSUM phát hiện quá tải kéo dài và PID tính mức giảm. Hệ thống áp dụng mức giảm lớn hơn giữa hai kênh.
+- Kênh nhiệt giảm tối đa 75%, kênh RAM giảm tối đa 40%. Với cấu hình 20 FPS phân tích và 5 FPS YOLO, hai mức sàn tương ứng là 5/2 FPS và 12/3 FPS. YOLO chỉ chạy nếu đã bật L3. Giới hạn riêng cho RAM giúp tránh giảm quá sâu khi bộ nhớ nền cao do model, bộ đệm hoặc dịch vụ khác.
+- Khi EWMA xuống dưới ngưỡng, phần tích phân giảm dần. Khi cả giá trị đo và EWMA thấp hơn ngưỡng ít nhất 3 °C hoặc 3 điểm phần trăm trong 3 giây, mức giảm của kênh đó hạ 5 điểm phần trăm mỗi giây. Nếu mất số đo, kênh đó giữ mức giảm gần nhất.
+- Khi RAM vượt ngưỡng, mỗi tiến trình dùng glibc thử trả các trang nhớ trống bằng `malloc_trim(0)` tối đa một lần mỗi 30 giây. Bộ đệm video nén, dữ liệu sự kiện và cache hệ điều hành được giữ nguyên.
+- Giới hạn FPS phân tích áp dụng trước bước map/RGA. Cửa sổ xác nhận chuyển động và số khung TAWL thay đổi theo FPS. Tắt `analysis_sampling_enabled` hoặc bật `validation_enabled` hay `l2_capture_enabled` sẽ giữ nguyên chính sách lấy mẫu phân tích đã cấu hình. Tệp phát lại ngoại tuyến giữ nguyên lịch theo PTS.
+
+Trong `logs/<phiên>/cameras/<camera>.log`, dòng `[GOVERNOR]` ghi mức giảm riêng `soc_cut_pct`, `ram_cut_pct` và mức áp dụng `cut_pct` khi khởi động, đổi giới hạn, đổi trạng thái cảm biến hoặc thử thu hồi RAM. `nan` báo thiếu số đo. `run_health.txt` tổng hợp mức giảm lớn nhất, trần FPS thấp nhất và số lần trả RAM theo các đoạn log còn giữ. Dùng `[PERF]` để đối chiếu với FPS thực đo.
+
+Khi đọc kết quả ở FPS thấp, lưu ý hai ảnh hưởng sau.
+
+- L3 cần ít nhất ba lần suy luận không khớp để kết luận `rejected`. Với trần 2 FPS, ba mẫu cần ít nhất một giây chuyển động hợp lệ. Khung phân tích thưa có thể kéo dài khoảng này. Sự kiện ngắn dễ nhận nhãn `insufficient` với lý do `too_few_inferences`. Cả hai nhãn đều không gửi clip sang L4.
+- MOG2 và L2 giữ nguyên lịch sử tính theo khung hình. 500 khung tương ứng khoảng 25 giây ở 20 FPS và 100 giây ở 5 FPS, nên nền và vùng chuyển động lặp thích nghi chậm hơn theo thời gian thực.
+
+Chạy `bash tools/check_resource_governor.sh` trên Linux hoặc WSL để kiểm tra với dữ liệu cảm biến mô phỏng.
+
 ## AI và giao nhận
 
 - `layer3_sample_fps` mặc định 5. YOLO xét vùng chuyển động đã gộp các cụm gần nhau. Nếu chưa khớp và ngoài vùng còn ít nhất 16 pixel hợp lệ, YOLO thử thêm một lần trên toàn khung.

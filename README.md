@@ -4,6 +4,7 @@ Firefly xử lý RTSP tại biên. OptiPlex lưu clip, ảnh và dữ liệu tì
 
 | Tầng | Đầu vào và đầu ra |
 | --- | --- |
+| L0 | Nhiệt độ SoC và RAM → điều chỉnh FPS phân tích, lấy mẫu YOLO và thu hồi bộ nhớ trống trong tiến trình |
 | L2 | Khung phân tích → mặt nạ chuyển động sau MOG2, lọc lặp và TAWL |
 | L2.5 | Chuyển động hợp lệ → sự kiện và bộ đệm video nén gốc |
 | L3 tùy chọn | Vùng chuyển động → YOLO, quyết định duyệt, ảnh đại diện và vector Re-ID nếu bật |

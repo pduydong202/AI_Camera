@@ -49,6 +49,7 @@ struct FrameResult {
 class MotionPipeline {
   public:
     MotionPipeline(const Config& cfg, double sourceFps, const cv::Size& analysisSize);
+    void setAnalysisFps(double fps);
 
     FrameResult process(const cv::Mat& gray, std::int64_t ptsNs, cv::Mat* l1Debug = nullptr,
                         cv::Mat* l2RepeatDebug = nullptr, cv::Mat* l3RainNoiseDebug = nullptr,
@@ -131,7 +132,6 @@ class MotionPipeline {
 
     Config cfg_;
     cv::Size size_;
-    double analysisFps_ = 0.0;
 
     // L1
     cv::Ptr<cv::BackgroundSubtractorMOG2> mog_;
