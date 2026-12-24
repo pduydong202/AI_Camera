@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
             static_cast<std::int64_t>(std::llround(1e9 / analysisFps));
 
         MotionPipeline motion(cfg, fps, analysis);
-        EventManager events(cfg);
+        EventManager events(cfg, fps);
 
         OfflineClipRecorder recorder(
             cfg,
@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
 
         std::cout
             << "================================================\n"
-            << "MOTION FILTER - WSL FIXED\n"
+            << "IDAL L2 - Offline motion analysis (WSL)\n"
             << "================================================\n"
             << "Input              : " << input << "\n"
             << "Source             : " << sourceWidth << "x" << sourceHeight
@@ -179,8 +179,8 @@ int main(int argc, char** argv) {
             << "Analysis rate      : " << f2(analysisFps) << " FPS\n"
             << "Warmup             : " << f2(cfg.startupWarmupSec) << " s\n"
             << "MOG2               : OpenCV defaults, shadows OFF\n"
-            << "L1                  : MOG2 foreground + 3x3 opening\n"
-            << "L2                  : finite-window repeat prior + containment\n"
+            << "Foreground (L1 mask): MOG2 foreground + 3x3 opening\n"
+            << "Repeat (L2 mask)    : finite-window repeat prior + containment\n"
             << "L2 cell/grid        : " << motion.l2CellSizePx() << " px / "
             << motion.l2GridCols() << "x" << motion.l2GridRows() << "\n"
             << "L2 history          : " << motion.l2HistoryFrames() << " analysis frames (finite window)\n"
@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
             << " x analysis FPS = " << motion.tawlTemporalFrames() << " frames\n"
             << "TAWL W              : " << cfg.tawlWidthFrameRatio
             << " x analysis width = " << motion.tawlWidthPx() << " px\n"
-            << "L3                  : TAWL evidence + component-level temporal support\n"
+            << "Rain (L3 mask)      : TAWL evidence + component-level temporal support\n"
             << "Event               : valid_ratio >= " << cfg.eventMinValidRatio
             << " of analysis frame\n"
             << "Full masks          : masks_full/full_L1/L2/L3*.mp4\n"

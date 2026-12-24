@@ -31,6 +31,28 @@ for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
         fi
     fi
 done
+# Read the RK3588 driver's utilization for each NPU core. Missing or
+# invalid data must not interrupt the run or look like an idle sample.
+npu_path=/sys/kernel/debug/rknpu/load
+npu_load=
+if [[ -r $npu_path ]]; then
+    npu_load=$(cat "$npu_path" 2>/dev/null) || npu_load=
+elif [[ ! -e $log_dir/.no_npu_sudo ]]; then
+    if ! npu_load=$(sudo -n cat "$npu_path" </dev/null 2>/dev/null); then
+        npu_load=
+        touch -- "$log_dir/.no_npu_sudo" || true
+    fi
+fi
+npu_pattern='Core0:[[:space:]]*([0-9]{1,3})%,[[:space:]]*Core1:[[:space:]]*([0-9]{1,3})%,[[:space:]]*Core2:[[:space:]]*([0-9]{1,3})%'
+if [[ $npu_load =~ $npu_pattern ]] &&
+    (( 10#${BASH_REMATCH[1]} <= 100 && 10#${BASH_REMATCH[2]} <= 100 && 10#${BASH_REMATCH[3]} <= 100 )); then
+    for core in 0 1 2; do
+        printf '%s,npu_core%s_pct,%s\n' "$elapsed" "$core" "${BASH_REMATCH[core+1]}"
+    done
+    printf '%s,npu_read_ok,1\n' "$elapsed"
+else
+    printf '%s,npu_read_ok,0\n' "$elapsed"
+fi
 )
 append_snapshot "$log_dir/system_metrics.csv" 'elapsed_sec,metric,value' "$metrics"
 if [[ ! -e $log_dir/thermal_types.txt ]]; then

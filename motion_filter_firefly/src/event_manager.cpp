@@ -7,11 +7,13 @@ constexpr double nsPerSecond = 1e9;
 constexpr double confirmationPeriods = 3.2;
 }
 
-EventManager::EventManager(const Config& c, double sourceFps)
+EventManager::EventManager(double postSec, double analysisTargetFps, double sourceFps)
     : postNs_(std::max<std::int64_t>(
-          0, static_cast<std::int64_t>(std::llround(c.eventPostSec * nsPerSecond)))) {
-    const auto analysisFps = sourceFps > 0.0 ? std::min(sourceFps, c.analysisTargetFps)
-                                            : c.analysisTargetFps;
+          0, static_cast<std::int64_t>(std::llround(postSec * nsPerSecond)))) {
+    setAnalysisFps(sourceFps > 0.0 ? std::min(sourceFps, analysisTargetFps) : analysisTargetFps);
+}
+
+void EventManager::setAnalysisFps(double analysisFps) {
     confirmationWindowNs_ = std::llround(confirmationPeriods * nsPerSecond /
                                          std::max(0.1, analysisFps));
 }

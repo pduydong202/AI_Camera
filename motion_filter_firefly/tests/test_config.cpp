@@ -41,6 +41,40 @@ int main(int argc, char** argv) {
         const auto text = content.str();
         const fs::path dir = argv[2];
         fs::create_directories(dir);
+        const auto governorPath = dir / "governor.yaml";
+        {
+            std::ofstream out(governorPath);
+            out << replace(replace(replace(text, "governor_enabled", ""),
+                                   "governor_soc_limit_c", ""), "governor_ram_limit_pct", "");
+        }
+        const auto legacyGovernor = loadConfig(governorPath.string());
+        check(legacyGovernor.governorEnabled && legacyGovernor.governorSocLimitC == 75 &&
+              legacyGovernor.governorRamLimitPct == 85, "Missing Layer 0 defaults");
+        {
+            std::ofstream out(governorPath);
+            out << replace(replace(replace(text, "governor_enabled", "0"),
+                                   "governor_soc_limit_c", "70"), "governor_ram_limit_pct", "80");
+        }
+        const auto modified = loadConfig(governorPath.string());
+        check(!modified.governorEnabled && modified.governorSocLimitC == 70 &&
+              modified.governorRamLimitPct == 80, "Layer 0 configuration ignored");
+        const auto layer3_path = dir / "layer3_rate.yaml";
+        {
+            std::ofstream out(layer3_path);
+            out << replace(text, "layer3_sample_fps", "");
+        }
+        check(loadConfig(layer3_path.string()).layer3SampleFps == 5.0,
+              "Legacy Layer 3 sampling default changed");
+        {
+            std::ofstream out(layer3_path);
+            out << replace(text, "layer3_sample_fps", "7.5");
+        }
+        const auto configured = loadConfig(layer3_path.string());
+        std::ostringstream settings;
+        writeRuntimeSettings(configured, settings);
+        check(configured.layer3SampleFps == 7.5 &&
+                  settings.str().find("layer3_sample_fps\t7.5\n") != std::string::npos,
+              "Layer 3 sampling rate is not configurable or logged");
         const fs::path legacyPath = dir / "legacy_illumination.yaml";
         {
             std::ofstream out(legacyPath);
@@ -76,6 +110,11 @@ int main(int argc, char** argv) {
         };
         reject(replace(text, "analysis_target_fps", ""));
         reject(replace(text, "analysis_target_fps", ".Nan"));
+        reject(replace(text, "governor_enabled", "2"));
+        reject(replace(text, "governor_soc_limit_c", ".Nan"));
+        reject(replace(text, "governor_ram_limit_pct", "100"));
+        reject(replace(text, "governor_ram_limit_pct", "-1"));
+        reject(replace(text, "layer3_sample_fps", "0"));
         reject(replace(text, "analysis_max_width", "854.5"));
         reject(replace(text, "record_enabled", "0.5"));
         reject(replace(text, "record_enabled", "2"));

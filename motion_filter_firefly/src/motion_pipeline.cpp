@@ -16,11 +16,6 @@ constexpr double NS_PER_SEC = 1e9;
 
 MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Size& analysisSize)
     : cfg_(cfg), size_(analysisSize) {
-    analysisFps_ = std::min(sourceFps, cfg_.analysisTargetFps);
-    if (!(analysisFps_ > 0.0)) {
-        analysisFps_ = cfg_.analysisTargetFps;
-    }
-
     // L1 remains a broad candidate generator. Defaults are explicit in YAML.
     if (cfg_.l1OpenclEnabled) {
         cv::ocl::setUseOpenCL(true);
@@ -39,7 +34,7 @@ MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Si
         cv::MORPH_RECT, cv::Size(cfg_.l1OpenKernelSize, cfg_.l1OpenKernelSize));
 
     // TAWL thresholds follow the configured analysis rate and frame width.
-    taFrames_ = std::max(1, static_cast<int>(std::ceil(cfg_.tawlTemporalFpsRatio * analysisFps_)));
+    setAnalysisFps(sourceFps);
     widthThresholdPx_ =
         std::max(1, static_cast<int>(std::ceil(cfg_.tawlWidthFrameRatio * size_.width)));
 
@@ -66,6 +61,11 @@ MotionPipeline::MotionPipeline(const Config& cfg, double sourceFps, const cv::Si
     temporalAge_ = cv::Mat::zeros(size_, CV_16U);
     pixelNeighborhood_ =
         cv::Mat::ones(cfg_.l3LocationNeighborhoodSize, cfg_.l3LocationNeighborhoodSize, CV_8U);
+}
+
+void MotionPipeline::setAnalysisFps(double fps) {
+    const double effective = fps > 0 ? std::min(fps, cfg_.analysisTargetFps) : cfg_.analysisTargetFps;
+    taFrames_ = std::max(1, static_cast<int>(std::ceil(cfg_.tawlTemporalFpsRatio * effective)));
 }
 
 cv::Mat MotionPipeline::poolForegroundDensity(const cv::Mat& l1Mask) const {
@@ -529,8 +529,8 @@ void MotionPipeline::classifyCurrentComponents(
         result.validPixels += total;
     }
 
-    // Full VALID mask is an optional observability output only.
-    if (validMask) {
+    // Materialize accepted foreground pixels for the vehicle gate or diagnostics.
+    if (validMask && result.validPixels > 0) {
         for (int y = 0; y < labels.rows; ++y) {
             const int* lp = labels.ptr<int>(y);
             uchar* vp = validMask->ptr<uchar>(y);
@@ -546,7 +546,7 @@ void MotionPipeline::classifyCurrentComponents(
 
 FrameResult MotionPipeline::process(const cv::Mat& gray, std::int64_t ptsNs, cv::Mat* l1Debug,
                                     cv::Mat* l2RepeatDebug, cv::Mat* l3RainNoiseDebug,
-                                    cv::Mat* validDebug, MotionTiming* timing) {
+                                    cv::Mat* validMask, MotionTiming* timing) {
     MotionStageProfiler perf(timing);
     if (gray.empty() || gray.type() != CV_8UC1 || gray.size() != size_) {
         throw std::runtime_error("MotionPipeline expects CV_8UC1 at the configured analysis size");
@@ -646,7 +646,7 @@ FrameResult MotionPipeline::process(const cv::Mat& gray, std::int64_t ptsNs, cv:
     // EVENT EVIDENCE DECISION
     // ------------------------------
     classifyCurrentComponents(labels, labelCount, componentPixels, repetitiveComponents, rainPixels,
-                              result, validDebug);
+                              result, validMask);
 
     result.validRatio =
         l1.total() > 0 ? static_cast<double>(result.validPixels) / static_cast<double>(l1.total())

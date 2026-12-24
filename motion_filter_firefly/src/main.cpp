@@ -2,6 +2,8 @@
 #include "event_manager.hpp"
 #include "gst_mpp_source.hpp"
 #include "l2_capture.hpp"
+#include "layer3/vehicle_gate.hpp"
+#include "layer4/video_delivery.hpp"
 #include "log_line.hpp"
 #include "main_affinity.hpp"
 #include "motion_pipeline.hpp"
@@ -341,7 +343,7 @@ int main(int argc, char** argv) {
                                        options, stopFlag, std::cout);
         }
         const recovery::Progress progress(progressFd);
-        std::optional<HttpRuntime> httpRuntime;
+        std::optional<layer4::HttpRuntime> httpRuntime;
         if (cfg.recordEnabled && cfg.recordDestination == "http") {
             const auto* url = std::getenv(cfg.recordServerUrlEnv.c_str());
             const auto* token = std::getenv(cfg.recordTokenEnv.c_str());
@@ -382,11 +384,25 @@ int main(int argc, char** argv) {
         if (cfg.validationEnabled) fs::create_directories(root / "masks");
 
         const auto csvLimit = run ? SessionCsv::segmentBytes : 0U;
-        SessionCsv eventCsv(root / "events.csv", "event,start_sec,stop_sec\n", csvLimit);
+        std::optional<SessionCsv> eventCsv;
+        try {
+            eventCsv.emplace(root / "events.csv", "event,start_sec,stop_sec\n", csvLimit);
+        } catch (const std::exception& e) {
+            LogLine(std::cerr) << "[EVENT CSV ERROR] camera=" << camera << " session=" << cfg.recordSessionId
+                              << " stage=open message=" << e.what() << '\n';
+        }
         auto writeEvent = [&](std::uint64_t id, std::int64_t startNs, std::int64_t stopNs) {
-            std::ostringstream row;
-            row << id << ',' << sec(startNs) << ',' << sec(stopNs) << '\n';
-            eventCsv.append(row.str(), true);
+            if (!eventCsv)
+                return;
+            try {
+                std::ostringstream row;
+                row << id << ',' << sec(startNs) << ',' << sec(stopNs) << '\n';
+                eventCsv->append(row.str(), true);
+            } catch (const std::exception& e) {
+                eventCsv.reset();
+                LogLine(std::cerr) << "[EVENT CSV ERROR] camera=" << camera << " session=" << cfg.recordSessionId
+                                  << " stage=append message=" << e.what() << '\n';
+            }
         };
         std::optional<SessionCsv> stats;
         const char* logDir = std::getenv("MOTION_LOG_DIR");
@@ -413,6 +429,16 @@ int main(int argc, char** argv) {
         if (cfg.recordEnabled)
             writer.start();
         EncodedRecorder recorder(cfg, writer, codec, gopHintSec);
+        std::unique_ptr<layer3::VehicleGate> vehicleGate;
+        if (cfg.layer3VehicleEnabled) {
+            int coreIndex = -1;
+            if (const auto* core = std::getenv("MOTION_L3_CORE_INDEX")) {
+                if (core[0] < '0' || core[0] > '2' || core[1] != '\0')
+                    throw std::runtime_error("Invalid MOTION_L3_CORE_INDEX (expected 0, 1 or 2)");
+                coreIndex = core[0] - '0';
+            }
+            vehicleGate = std::make_unique<layer3::VehicleGate>(cfg, recorder, coreIndex);
+        }
         GstMppSource source(input, cfg, codec);
         source.setStopFlag(stopFlag);
 
@@ -462,6 +488,7 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(std::min(2.0, cfg.rtspStallTimeoutSec / 3.0)));
         auto nextHeartbeat = wallStart;
         GrayFrame frame;
+        layer0::Rates appliedRates = layer0::ratesFor(cfg, 0);
         const bool measure = cfg.perfStatsEnabled != 0;
         const bool measureBandwidth = source.isRtsp();
         auto bandwidthStart = wallStart;
@@ -522,7 +549,8 @@ int main(int argc, char** argv) {
             if (writer.hasError())
                 throw std::runtime_error(writer.errorMessage());
             if (!motion) {
-                motion = std::make_unique<MotionPipeline>(cfg, frame.fps, frame.image.size());
+                const double initialFps = std::min(frame.fps, frame.rates.analysisFps);
+                motion = std::make_unique<MotionPipeline>(cfg, initialFps, frame.image.size());
                 if (l2Capture) {
                     try {
                         l2capture::Header h;
@@ -544,7 +572,8 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                events = std::make_unique<EventManager>(cfg, frame.fps);
+                events = std::make_unique<EventManager>(cfg, initialFps);
+                appliedRates.analysisFps = frame.rates.analysisFps;
                 if (cfg.validationEnabled != 0) {
                     eventMasks = std::make_unique<ValidationRecorder>(
                         cfg, std::min(frame.fps, cfg.analysisTargetFps), frame.image.size());
@@ -568,6 +597,14 @@ int main(int argc, char** argv) {
                     << "[AFFINITY] main_pid=" << getpid() << " cpus=" << allowedCpus() << '\n';
             }
 
+            if (frame.rates.analysisFps != appliedRates.analysisFps) {
+                const double fps = std::min(frame.fps, frame.rates.analysisFps);
+                motion->setAnalysisFps(fps);
+                events->setAnalysisFps(fps);
+            }
+            if (vehicleGate && frame.rates.layer3Fps != appliedRates.layer3Fps)
+                vehicleGate->setSampleFps(frame.rates.layer3Fps);
+            appliedRates = frame.rates;
             if (firstPts < 0)
                 firstPts = frame.ptsNs;
             lastPts = frame.ptsNs;
@@ -578,12 +615,13 @@ int main(int argc, char** argv) {
             const double processCpuStart = measure ? timingThreadCpuMs() : 0.0;
             const auto processStart = measure ? Clock::now() : Clock::time_point{};
             FrameResult r;
+            cv::Mat validMotionMask;
             if (eventMasks || l2Capture) {
-                cv::Mat l1, l2, l3, valid;
+                cv::Mat l1, l2, l3;
                 r = motion->process(frame.image, frame.ptsNs, &l1, eventMasks ? &l2 : nullptr, &l3,
-                                    &valid, measure ? &frameStages : nullptr);
+                                    &validMotionMask, measure ? &frameStages : nullptr);
                 if (eventMasks)
-                    eventMasks->pushFrame(l1, l2, l3, valid, frame.ptsNs);
+                    eventMasks->pushFrame(l1, l2, l3, validMotionMask, frame.ptsNs);
                 if (l2Capture) {
                     try {
                         l2capture::Meta m;
@@ -601,7 +639,7 @@ int main(int argc, char** argv) {
                         const std::array<l2capture::Plane<std::uint8_t>, 3> masks{
                             {{l1.ptr<std::uint8_t>(), l1.step1()},
                              {l3.ptr<std::uint8_t>(), l3.step1()},
-                             {valid.ptr<std::uint8_t>(), valid.step1()}}};
+                             {validMotionMask.ptr<std::uint8_t>(), validMotionMask.step1()}}};
                         l2Capture->append(m, {density.ptr<float>(), density.step1()}, masks);
                     } catch (const std::exception& e) {
                         l2CaptureError = e.what();
@@ -610,9 +648,8 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                // Production path: do not build/copy L1/L2/L3/VALID debug masks.
-                // Detection/event logic is identical; only observability work is skipped.
-                r = motion->process(frame.image, frame.ptsNs, nullptr, nullptr, nullptr, nullptr,
+                r = motion->process(frame.image, frame.ptsNs, nullptr, nullptr, nullptr,
+                                    vehicleGate ? &validMotionMask : nullptr,
                                     measure ? &frameStages : nullptr);
             }
             const double processMs = measure ? elapsedMs(processStart) : 0.0;
@@ -623,8 +660,11 @@ int main(int argc, char** argv) {
             const auto eventStart = measure ? Clock::now() : Clock::time_point{};
             if (auto signal = events->process(r.hasValidMotion, frame.ptsNs, frame.durationNs)) {
                 if (signal->type == EventSignal::Type::Start) {
+                    if (vehicleGate)
+                        vehicleGate->startEvent(signal->eventId, signal->ptsNs);
+                    else
+                        recorder.startEvent(signal->eventId, signal->ptsNs);
                     starts[signal->eventId] = signal->ptsNs;
-                    recorder.startEvent(signal->eventId, signal->ptsNs);
                     if (eventMasks)
                         eventMasks->startEvent(signal->eventId, signal->ptsNs);
                     LogLine(std::cout) << "[EVENT START] " << signal->eventId
@@ -633,7 +673,10 @@ int main(int argc, char** argv) {
                     const auto st =
                         starts.count(signal->eventId) ? starts[signal->eventId] : signal->ptsNs;
                     writeEvent(signal->eventId, st - firstPts, signal->ptsNs - firstPts);
-                    recorder.stopEvent(signal->eventId);
+                    if (vehicleGate)
+                        vehicleGate->stopEvent(signal->eventId, signal->ptsNs);
+                    else
+                        recorder.stopEvent(signal->eventId);
                     if (eventMasks)
                         eventMasks->stopEvent(signal->eventId);
                     starts.erase(signal->eventId);
@@ -641,6 +684,9 @@ int main(int argc, char** argv) {
                                        << " at=" << f2(sec(signal->ptsNs - firstPts)) << "s\n";
                 }
             }
+            // Attach this analysis frame's motion evidence to the current event.
+            if (vehicleGate)
+                vehicleGate->observeFrame(frame.ptsNs, frame.image, frame.uv, validMotionMask, r.validPixels);
 
             const double eventMs = measure ? elapsedMs(eventStart) : 0.0;
             double localDelayMs = -1.0;
@@ -809,12 +855,19 @@ int main(int argc, char** argv) {
             progress.fatal();
         packetThread.quiesce();
         if (events) {
-            const auto endPts = lastPts + std::max<std::int64_t>(0, lastDur);
+            // A live session may end between analysis samples. Include the
+            // decoded tail when closing an active event and its diagnostic clip.
+            const auto endPts = source.isRtsp()
+                ? source.lastDecodedEndNs()
+                : lastPts + std::max<std::int64_t>(0, lastDur);
             if (auto signal = events->finish(endPts)) {
                 const auto st =
                     starts.count(signal->eventId) ? starts[signal->eventId] : signal->ptsNs;
                 writeEvent(signal->eventId, st - firstPts, signal->ptsNs - firstPts);
-                recorder.stopEvent(signal->eventId);
+                if (vehicleGate)
+                    vehicleGate->stopEvent(signal->eventId, signal->ptsNs);
+                else
+                    recorder.stopEvent(signal->eventId);
                 if (eventMasks)
                     eventMasks->stopEvent(signal->eventId);
             }
@@ -826,6 +879,14 @@ int main(int argc, char** argv) {
             eventMasks->close();
         }
         writer.close();
+        if (cfg.recordEnabled && cfg.recordDestination == "http") {
+            const auto unconfirmed = writer.unconfirmedEvents();
+            LogLine(std::cout) << "[DELIVERY SUMMARY] camera=" << cfg.recordCameraId
+                               << " session=" << cfg.recordSessionId
+                               << " ready=" << writer.sentEvents()
+                               << " failed=" << writer.lostEvents() - unconfirmed
+                               << " unconfirmed=" << unconfirmed << '\n';
+        }
         if (writer.hasError()) {
             progress.fatal();
             throw std::runtime_error(writer.errorMessage());

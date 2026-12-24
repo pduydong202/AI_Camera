@@ -15,11 +15,12 @@ MAX_AGE = 7 * 86400
 MARKER = ".managed-diagnostics-v1"
 RUN_ID = re.compile(r"\d{8}T\d{6}_pid\d+")
 SESSION = re.compile(r"\d{8}T\d{6}\.\d{6}Z_pid(\d+)")
-CSV = re.compile(r"(?:events|frame_stats)\.csv(?:\.[123])?")
+CSV = re.compile(r"(?:events|frame_stats|layer3_events)\.csv(?:\.[123])?")
 SEGMENT = re.compile(r".+\.[123]")
 RUN_FILES = set("""
-    .low_space binary_sha256.txt camera_inventory.tsv clip_inventory.csv clip_probe_errors.txt
-    config.yaml date.txt exits.txt mpp_plugin.txt partial_clips.txt run_health.txt run.txt
+    .low_space .no_npu_sudo binary_sha256.txt camera_inventory.tsv clip_inventory.csv clip_probe_errors.txt
+    config.yaml date.txt delivery_events.csv exits.txt layer3_model_sha256.txt layer3_reid_model_sha256.txt
+    mpp_plugin.txt partial_clips.txt run_health.txt run.txt
     runtime_settings.tsv script_sha256.txt source_sha256.txt summary.txt supervisors.tsv
     system_summary.txt thermal_types.txt thread_affinity.txt worker_memory_summary.csv
 """.split())

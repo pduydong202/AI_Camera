@@ -2,7 +2,6 @@
 
 #include "bounded_queue.hpp"
 #include "config.hpp"
-#include "http_upload.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -12,6 +11,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace layer4 { class VideoDelivery; }
 
 struct EncodedPacket {
     std::vector<std::uint8_t> data;
@@ -39,11 +40,13 @@ class AsyncClipWriter {
     }
 
     std::string errorMessage() const;
-    std::uint64_t sentEvents() const { return sentEvents_.load(); }
-    std::uint64_t lostEvents() const { return lostEvents_.load(); }
+    std::uint64_t sentEvents() const;
+    std::uint64_t lostEvents() const;
+    std::uint64_t unconfirmedEvents() const;
 
   private:
-    enum class MessageType { Start, Packet, Stop };
+    friend class EncodedRecorder;
+    enum class MessageType { Start, Packet, Stop, SaveLocal };
 
     struct Message {
         MessageType type = MessageType::Packet;
@@ -55,7 +58,10 @@ class AsyncClipWriter {
     };
 
     bool enqueue(Message msg);
-    void dropEvent(std::uint64_t eventId, const char* reason);
+    bool saveLocalClip(std::uint64_t eventId, const std::string& codec,
+                       std::vector<std::shared_ptr<EncodedPacket>> packets);
+    bool registerDelivery(std::uint64_t eventId);
+    void failDelivery(std::uint64_t eventId, const char* reason);
 
     void run();
     bool openSession(const Message& msg);
@@ -80,11 +86,11 @@ class AsyncClipWriter {
     std::uint64_t activeEventId_ = 0;
     std::int64_t baseTimeNs_ = 0;
     std::int64_t lastPtsNs_ = 0;
-    std::unique_ptr<HttpUpload> upload_;
+    std::unique_ptr<layer4::VideoDelivery> delivery_;
     bool httpSessionFailed_ = false;
     std::string sessionError_;
+    const char* sessionFailureReason_ = nullptr;
     std::atomic<std::size_t> queuedBytes_{0};
-    std::atomic<std::uint64_t> abortedThrough_{0}, sentEvents_{0}, lostEvents_{0};
     std::atomic<std::int64_t> shutdownDeadlineNs_{0};
 };
 
@@ -95,6 +101,12 @@ class EncodedRecorder {
 
     void pushPacket(const std::shared_ptr<EncodedPacket>& packet);
     void startEvent(std::uint64_t eventId, std::int64_t eventStartPtsNs);
+    // Retain bounded, keyframe-backed history until Layer 3 approves it.
+    bool stageEvent(std::uint64_t eventId, std::int64_t eventStartPtsNs);
+    bool candidateHealthy(std::uint64_t eventId) const;
+    bool approveEvent(std::uint64_t eventId, std::int64_t matchPtsNs);
+    bool saveRejectedEvent(std::uint64_t eventId, std::int64_t endPtsNs, AsyncClipWriter& writer);
+    void discardEvent(std::uint64_t eventId);
     void stopEvent(std::uint64_t eventId);
     void finish();
 
@@ -105,6 +117,9 @@ class EncodedRecorder {
   private:
     void purgeRingLocked(std::int64_t newestPtsNs);
     std::vector<std::shared_ptr<EncodedPacket>> selectPreRollLocked(std::int64_t eventPtsNs) const;
+    void clearPendingLocked();
+    void retainPendingLocked(const std::shared_ptr<EncodedPacket>& packet);
+    bool trimUploadLocked(std::int64_t matchPtsNs);
 
     Config cfg_;
     AsyncClipWriter& writer_;
@@ -119,4 +134,7 @@ class EncodedRecorder {
     std::uint64_t activeEventId_ = 0;
     std::int64_t lastForwardedPtsNs_ = -1;
     std::size_t ringBytes_ = 0;
+    std::uint64_t pendingEventId_ = 0;
+    std::size_t pendingBytes_ = 0;
+    std::vector<std::shared_ptr<EncodedPacket>> pendingPackets_;
 };

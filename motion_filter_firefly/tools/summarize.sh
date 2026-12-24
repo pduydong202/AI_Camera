@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+exec </dev/null
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$script_dir/log_segments.sh"
 log_dir="${1:?Usage: bash tools/summarize.sh <log_dir> [warmup_sec]}"
@@ -9,16 +10,21 @@ if [[ ! -d "$log_dir" || ! "$warmup_sec" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     exit 1
 fi
 shopt -s nullglob
-log_files=("$log_dir"/cameras/*.log)
+log_files=("$log_dir"/cameras/*.log{,.[123]})
 if ((${#log_files[@]} == 0)); then
     echo "No camera log files found."
-    exit 1
+    exit 0
 fi
 printf 'SUMMARY (retained windows starting after warmup=%s seconds)\n' "$warmup_sec"
-for log_file in "${log_files[@]}"; do
+declare -A seen_logs=()
+for segment in "${log_files[@]}"; do
+    log_file=${segment%.log*}.log
+    [[ ! ${seen_logs[$log_file]+listed} ]] || continue
+    seen_logs[$log_file]=1
     label="${log_file##*/}"
     label="${label%.log}"
     retained_segments "$log_file"
+    ((${#segments[@]})) || continue
     printf '%s retained_log_segments=%d\n' "$label" "${#segments[@]}"
     awk -v label="$label" -v warmup="$warmup_sec" '
         /\[PERF\]/ {

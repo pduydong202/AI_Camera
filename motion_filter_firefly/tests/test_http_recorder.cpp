@@ -1,5 +1,7 @@
 #include "recorder_fixture.hpp"
 #include "event_manager.hpp"
+#include "layer4/video_delivery.hpp"
+#include <fstream>
 #include <thread>
 
 int main(int argc, char** argv) {
@@ -42,8 +44,8 @@ int main(int argc, char** argv) {
             std::cout << "PASS: " << actual.size() << " remote compressed pictures/PTS/DTS/keyframes preserved\n";
             return 0;
         }
-        check(argc == 6, "Usage: test_http_recorder fixture output url token good|event|reject|recovery|budget");
-        const HttpRuntime httpRuntime;
+        check(argc == 6, "Usage: test_http_recorder fixture output url token mode");
+        const layer4::HttpRuntime httpRuntime;
         gst_init(&argc, &argv);
         const auto packets = readPackets(argv[1]);
         Config cfg{};
@@ -70,14 +72,43 @@ int main(int argc, char** argv) {
         }
         const auto started = std::chrono::steady_clock::now();
         AsyncClipWriter writer(cfg);
-        writer.start();
+        if (mode != "backlog") writer.start();
         auto submit = [&](std::uint64_t id) {
             const auto middle = packets.begin() + static_cast<std::ptrdiff_t>(packets.size() / 2);
             check(writer.beginClip(id, "h264", {packets.begin(), middle}), "begin rejected");
             for (auto it = middle; it != packets.end(); ++it) writer.pushPacket(id, *it);
             writer.endClip(id);
         };
-        if (mode == "event") {
+        if (mode == "late_approval") {
+            cfg.recordEnabled = 1;
+            cfg.recordRingSec = 4;
+            cfg.eventPreSec = 2;
+            EncodedRecorder recorder(cfg, writer, "h264", 1);
+            // The oversized prefix must never reach the muxer. Force a ring
+            // rollover and then leave more than 8 MiB before the real video.
+            for (int i = 0; i < 4; ++i) {
+                auto prefix = std::make_shared<EncodedPacket>();
+                prefix->data.resize(9U * 1024U * 1024U);
+                prefix->keyframe = true;
+                prefix->ptsNs = i * 1000000000LL;
+                recorder.pushPacket(prefix);
+                if (i == 0) {
+                    check(recorder.stageEvent(99, 0), "could not stage oversized GOP");
+                    check(!recorder.approveEvent(99, 0), "oversized GOP reached HTTP");
+                    check(recorder.stageEvent(1, 0), "could not stage delayed approval");
+                }
+            }
+            check(recorder.candidateHealthy(1), "rolling history dropped pending event");
+            for (std::size_t i = 0; i < packets.size(); ++i) {
+                auto packet = std::make_shared<EncodedPacket>(*packets[i]);
+                packet->ptsNs += 4000000000LL;
+                packet->dtsNs += 4000000000LL;
+                recorder.pushPacket(packet);
+                if (i == 42)
+                    check(recorder.approveEvent(1, 6000000000LL), "late approval failed");
+            }
+            recorder.finish();
+        } else if (mode == "event") {
             cfg.analysisTargetFps = 20.0;
             cfg.recordEnabled = 1;
             cfg.eventPreSec = cfg.eventPostSec = 2;
@@ -97,14 +128,40 @@ int main(int argc, char** argv) {
                 }
             }
             recorder.finish();
-        } else if (mode == "budget") {
+        } else if (mode == "budget" || mode == "backlog" || mode == "ack_race") {
+            if (mode == "backlog") {
+                submit(1);
+            } else if (mode == "ack_race") {
+                submit(1);
+                const auto root = fs::path(cfg.outputRoot).parent_path();
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                while (!fs::exists(root / "ack-wait") && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                check(fs::exists(root / "ack-wait"), "receiver did not reach the acknowledgement barrier");
+            }
             auto huge = std::make_shared<EncodedPacket>();
             huge->data.resize(33U * 1024U * 1024U);
             const auto begin = std::chrono::steady_clock::now();
-            check(!writer.beginClip(1, "h264", {huge}), "unbounded packet accepted");
+            const std::uint64_t oversized = mode == "budget" ? 1 : 2;
+            check(!writer.beginClip(oversized, "h264", {huge}), "unbounded packet accepted");
             check(std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(250),
                   "network enqueue blocked producer");
+            if (mode == "ack_race") {
+                check(writer.lostEvents() == 1, "backlog lost the earlier completing event");
+                std::ofstream release(fs::path(cfg.outputRoot).parent_path() / "release-ack");
+                check(release.good(), "cannot release acknowledgement barrier");
+            } else {
+                if (mode == "backlog") writer.start();
+                submit(oversized + 1);
+            }
+        } else if (mode == "no_keyframe") {
+            cfg.recordEnabled = 1;
+            EncodedRecorder recorder(cfg, writer, "h264", 0);
+            recorder.startEvent(1, 0);
+            recorder.startEvent(1, 0);
             submit(2);
+        } else if (mode == "abort") {
+            check(writer.beginClip(1, "h264", packets), "abort fixture event rejected");
         } else {
             submit(1);
             if (mode == "recovery") {
@@ -116,14 +173,25 @@ int main(int argc, char** argv) {
             }
         }
         writer.close();
+        writer.close(); // Closing again must not repeat delivery outcomes.
         check(!writer.hasError(), "network failure killed the analysis worker");
-        check(writer.sentEvents() == (mode == "reject" ? 0U : 1U), "unexpected confirmed event count");
-        if (mode != "good" && mode != "event" && mode != "jitter" && mode != "tiny")
-            check(writer.lostEvents() >= 1, "missing lost event diagnostic");
+        const bool clean = mode == "good" || mode == "event" || mode == "jitter" || mode == "tiny" ||
+                           mode == "late_approval";
+        const bool ready = clean ||
+                           mode == "recovery" || mode == "budget" || mode == "backlog" ||
+                           mode == "ack_race" || mode == "no_keyframe";
+        const bool expectedUnconfirmed = mode == "ack_lost" || mode == "conflict";
+        const unsigned losses = mode == "backlog" ? 2 : (clean ? 0 : 1);
+        check(writer.sentEvents() == (ready ? 1U : 0U), "unexpected confirmed event count");
+        check(writer.lostEvents() == losses, "missing or duplicate lost event outcome");
+        if (mode != "stall")
+            check(writer.unconfirmedEvents() == (expectedUnconfirmed ? 1U : 0U),
+                  "unexpected unconfirmed event count");
         check(std::chrono::steady_clock::now() - started < std::chrono::seconds(12), "unbounded close");
         check(!fs::exists(cfg.outputRoot), "HTTP mode created a local video directory");
         std::cout << "PASS: HTTP " << mode << " confirmed=" << writer.sentEvents()
-                  << " failure_boundaries=" << writer.lostEvents() << " no local video files\n";
+                  << " sender_failures=" << writer.lostEvents()
+                  << " unconfirmed=" << writer.unconfirmedEvents() << " no local video files\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

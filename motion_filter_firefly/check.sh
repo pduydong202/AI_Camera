@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 python3 -B tests/test_diagnostic_retention.py
 python3 -B tests/test_collection.py
-for check in config affinity recovery recorder http_sender event_manager sparse_l3 algorithm_config l2_capture live_budget pts_diagnostics source_timeline startup_keyframe rtsp_tail stage_timing log_line launcher; do
+for check in config resource_governor affinity recovery recorder http_sender event_manager vehicle_gate sparse_l3 algorithm_config l2_capture live_budget pts_diagnostics source_timeline startup_keyframe rtsp_tail stage_timing log_line launcher; do
     printf '\n[CHECK] %s\n' "$check"
     bash "tools/check_$check.sh"
 done

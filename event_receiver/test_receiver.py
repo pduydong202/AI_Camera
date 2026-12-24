@@ -1,3 +1,5 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -16,7 +18,18 @@ from recheck_failed import verify_sample
 
 FIXTURE = Path(__file__).resolve().parents[1] / "motion_filter_firefly/tests/fixtures/recorder_h264.mp4"
 PATH = "/v1/events/firefly01/cam01/20261027T010101.123456Z_pid1/1.mp4"
+SNAPSHOT_PATH = PATH.removesuffix(".mp4") + ".jpg"
 TOKEN = "test-secret"
+# Synthetic single-color 32x24 JPEG.
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjI4LjEwMQD/2wBDAAgEBAQEBAUFBQUFBQYGBg"
+    "YGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABNAAEBAAAA"
+    "AAAAAAAAAAAAAAAABwEBAQEAAAAAAAAAAAAAAAAAAAUHEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAA"
+    "AAAAAAAAAAAAAA/8AAEQgAGAAgAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8AjgDf0oAAAAAB/9k="
+)
+SNAPSHOT_HEADERS = {"Content-Type": "image/jpeg", "X-Snapshot-Class": "car",
+                    "X-Snapshot-Confidence": "0.83", "X-Snapshot-Laplacian": "256.25",
+                    "X-Snapshot-Frame-Pts-Ns": "4321000000", "X-Snapshot-Bbox": "10,20,32,24"}
 
 
 class ReceiverTests(unittest.TestCase):
@@ -34,15 +47,20 @@ class ReceiverTests(unittest.TestCase):
         self.thread.join()
         self.directory.cleanup()
 
-    def put(self, data, path=PATH, token=TOKEN, chunked=False):
+    def put(self, data, path=PATH, token=TOKEN, chunked=False, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         body = [data[i:i+137] for i in range(0, len(data), 137)] if chunked else data
-        connection.request("PUT", path, body, {"Authorization": "Bearer " + token,
-                           "Content-Type": "video/mp4"}, encode_chunked=chunked)
-        response = connection.getresponse()
-        result = response.status, json.loads(response.read())
-        connection.close()
-        return result
+        request_headers = {"Authorization": "Bearer " + token, "Content-Type": "video/mp4"}
+        request_headers.update(headers or {})
+        try:
+            connection.request("PUT", path, body, request_headers, encode_chunked=chunked)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def put_snapshot(self, data=JPEG, path=SNAPSHOT_PATH, headers=None, **options):
+        return self.put(data, path, headers={**SNAPSHOT_HEADERS, **(headers or {})}, **options)
 
     def files(self, pattern):
         return list(Path(self.directory.name).rglob(pattern))
@@ -69,6 +87,51 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(self.put(self.video)[0], 201)
         self.assertEqual(self.put(self.video)[0], 409)
         self.assertEqual(len(self.files("clip.mp4")), 1)
+
+    def test_snapshot_and_video_publish_in_either_order(self):
+        status, response = self.put_snapshot()
+        self.assertEqual(status, 201, response)
+        self.assertEqual(response, {"status": "ready", "bytes": len(JPEG),
+                                    "sha256": hashlib.sha256(JPEG).hexdigest()})
+        inbox = Path(self.directory.name)
+        identity = Path("firefly01/cam01/20261027T010101.123456Z_pid1/1")
+        self.assertFalse((inbox / identity).exists())
+        snapshot = inbox / "_snapshots" / identity / "snapshot.jpg"
+        self.assertEqual(snapshot.read_bytes(), JPEG)
+        record = json.loads(snapshot.with_name("snapshot.json").read_text())
+        self.assertEqual(record, {**response, "device": "firefly01", "camera": "cam01",
+                                  "session": identity.parent.name, "event": "1", "class": "car",
+                                  "confidence": 0.83, "laplacian_score": 256.25,
+                                  "frame_pts_ns": 4321000000, "bbox": [10, 20, 32, 24],
+                                  "received_utc": record["received_utc"]})
+        self.assertEqual(self.put(self.video)[0], 201)
+        self.assertEqual(self.put(self.video, PATH.replace("/1.mp4", "/2.mp4"))[0], 201)
+        self.assertEqual(self.put_snapshot(path=SNAPSHOT_PATH.replace("/1.jpg", "/2.jpg"))[0], 201)
+        self.assertEqual(len(self.files("snapshot.jpg")), 2)
+        self.assertEqual(len(self.files("clip.mp4")), 2)
+
+    def test_snapshot_retry_is_idempotent_and_conflicting_score_does_not_replace(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(lambda _: self.put_snapshot(), range(2)))
+        self.assertEqual(sorted(status for status, _ in replies), [200, 201])
+        self.assertEqual(replies[0][1], replies[1][1])
+        self.assertEqual(self.put_snapshot(headers={"X-Snapshot-Confidence": "0.95"})[0], 409)
+        self.assertEqual(len(self.files("snapshot.json")), 1)
+        record = json.loads(self.files("snapshot.json")[0].read_text())
+        self.assertEqual(record["confidence"], 0.83)
+        self.assertEqual(self.files("*.part"), [])
+
+    def test_snapshot_rejects_invalid_metadata_jpeg_or_request_framing(self):
+        self.assertEqual(self.put_snapshot(token="wrong")[0], 401)
+        self.assertEqual(self.put_snapshot(headers={"Content-Type": "image/png"})[0], 415)
+        self.assertEqual(self.put_snapshot(headers={"X-Snapshot-Confidence": "NaN"})[0], 400)
+        self.assertEqual(self.put_snapshot(headers={"X-Snapshot-Bbox": "1,2,3,0"})[0], 400)
+        self.assertEqual(self.put_snapshot(chunked=True)[0], 400)
+        self.assertEqual(self.put_snapshot(b"x" * (64 * 1024 + 1))[0], 413)
+        self.assertEqual(self.put_snapshot(b"\xff\xd8garbage\xff\xd9")[0], 422)
+        self.assertEqual(self.files("snapshot.jpg"), [])
+        self.assertEqual(self.files("snapshot.json"), [])
+        self.assertEqual(self.files("*.part"), [])
 
     def test_auth_path_and_invalid_video(self):
         self.assertEqual(self.put(b"bad", token="wrong")[0], 401)

@@ -147,12 +147,69 @@ Config loadConfig(const std::string& path) {
     R("evidence_sample_clip_count", evidenceSampleClipCount);
     R("evidence_sample_max_mib", evidenceSampleMaxMiB);
 #undef R
+    // Older configurations can omit Layer 0 and Layer 3 settings.
+#define OPTIONAL(k, f)                             \
+    do {                                           \
+        allowed.insert(k);                         \
+        if (!fs[k].empty()) read(fs.root(), k, c.f); \
+    } while (false)
+    OPTIONAL("governor_enabled", governorEnabled);
+    OPTIONAL("governor_soc_limit_c", governorSocLimitC);
+    OPTIONAL("governor_ram_limit_pct", governorRamLimitPct);
+    OPTIONAL("layer3_vehicle_enabled", layer3VehicleEnabled);
+    OPTIONAL("layer3_save_rejected", layer3SaveRejected);
+    OPTIONAL("layer3_snapshot_enabled", layer3SnapshotEnabled);
+    OPTIONAL("layer3_model_path", layer3ModelPath);
+    OPTIONAL("layer3_sample_fps", layer3SampleFps);
+    OPTIONAL("layer3_person_enabled", layer3PersonEnabled);
+    OPTIONAL("layer3_reid_enabled", layer3ReIdEnabled);
+    OPTIONAL("layer3_reid_model_path", layer3ReIdModelPath);
+    OPTIONAL("layer3_reid_model_id", layer3ReIdModelId);
+    OPTIONAL("layer3_reid_target", layer3ReIdTarget);
+    OPTIONAL("layer3_reid_max_entries", layer3ReIdMaxEntries);
+#undef OPTIONAL
     keys(fs.root(), allowed);
     if (c.outputRoot.empty() || c.decoderElement.empty())
         throw std::runtime_error("Output root and decoder element cannot be empty");
     positive("analysis_max_width", c.analysisMaxWidth);
     positive("analysis_max_height", c.analysisMaxHeight);
     positive("analysis_target_fps", c.analysisTargetFps);
+    // Each limit needs room for the three-unit recovery band.
+    if (!(c.governorSocLimitC > 3 && c.governorSocLimitC <= 125))
+        throw std::runtime_error("governor_soc_limit_c must be in (3,125]");
+    if (!(c.governorRamLimitPct > 3 && c.governorRamLimitPct < 100))
+        throw std::runtime_error("governor_ram_limit_pct must be in (3,100)");
+    positive("layer3_sample_fps", c.layer3SampleFps);
+    if (c.layer3VehicleEnabled &&
+        (!c.recordEnabled || c.layer3ModelPath.empty() ||
+         c.layer3SampleFps < 2.0 || c.layer3SampleFps > std::min(10.0, c.analysisTargetFps)))
+        throw std::runtime_error("Layer 3 requires recording, an RKNN model and 2–10 samples/sec "
+                                 "without exceeding the analysis rate");
+    if (c.layer3ModelPath.find_first_of("\r\n\t") != std::string::npos)
+        throw std::runtime_error("Layer 3 model path cannot contain tabs or newlines");
+    if (c.layer3SaveRejected && !c.layer3VehicleEnabled)
+        throw std::runtime_error("Saving rejected clips requires the Layer 3 vehicle gate");
+    if (c.layer3PersonEnabled && !c.layer3VehicleEnabled)
+        throw std::runtime_error("The Layer 3 person class requires the Layer 3 gate");
+    if (c.layer3ReIdModelPath.find_first_of("\r\n\t") != std::string::npos)
+        throw std::runtime_error("The Re-ID model path cannot contain tabs or newlines");
+    if (c.layer3ReIdEnabled) {
+#ifndef MOTION_LAYER3_REID
+        throw std::runtime_error("Layer 3 Re-ID requires a build with MOTION_LAYER3_REID=ON");
+#else
+        if (!c.layer3VehicleEnabled || !c.layer3SnapshotEnabled || c.recordDestination != "http")
+            throw std::runtime_error("Layer 3 Re-ID requires the AI gate, snapshots and HTTP recording");
+        if (c.layer3ReIdTarget != "person" && c.layer3ReIdTarget != "car" && c.layer3ReIdTarget != "vehicle")
+            throw std::runtime_error("layer3_reid_target must be person, car or vehicle");
+        if (c.layer3ReIdTarget == "person" && !c.layer3PersonEnabled)
+            throw std::runtime_error("OSNet person Re-ID requires layer3_person_enabled: 1");
+        if (c.layer3ReIdModelPath.empty() ||
+            !std::regex_match(c.layer3ReIdModelId, std::regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")))
+            throw std::runtime_error("Layer 3 Re-ID requires a model path and a valid model ID");
+        if (c.layer3ReIdMaxEntries < 1 || c.layer3ReIdMaxEntries > 4096)
+            throw std::runtime_error("layer3_reid_max_entries must be within 1–4096");
+#endif
+    }
     positive("opencv_threads", c.opencvThreads);
     positive("fallback_fps", c.fallbackFps);
     positive("stats_interval_sec", c.statsIntervalSec);
@@ -248,7 +305,13 @@ Config loadConfig(const std::string& path) {
 #define F(k, f) flag(k, c.f)
     F("analysis_allow_upscale", analysisAllowUpscale);
     F("analysis_sampling_enabled", analysisSamplingEnabled);
+    F("governor_enabled", governorEnabled);
     F("analysis_sparse_l3_enabled", analysisSparseL3Enabled);
+    F("layer3_vehicle_enabled", layer3VehicleEnabled);
+    F("layer3_save_rejected", layer3SaveRejected);
+    F("layer3_snapshot_enabled", layer3SnapshotEnabled);
+    F("layer3_person_enabled", layer3PersonEnabled);
+    F("layer3_reid_enabled", layer3ReIdEnabled);
     F("l1_opencl_enabled", l1OpenclEnabled);
     F("validation_enabled", validationEnabled);
     F("frame_stats_enabled", frameStatsEnabled);
@@ -274,11 +337,21 @@ void writeRuntimeSettings(const Config& c, std::ostream& output) {
     S("status_interval_sec", statusIntervalSec);
     S("rtsp_stall_timeout_sec", rtspStallTimeoutSec);
     S("system_sample_interval_sec", systemSampleIntervalSec);
+    S("governor_enabled", governorEnabled);
+    S("governor_soc_limit_c", governorSocLimitC);
+    S("governor_ram_limit_pct", governorRamLimitPct);
     S("affinity_snapshot_after_sec", affinitySnapshotAfterSec);
     S("launcher_poll_ms", launcherPollMs);
     S("evidence_sample_clip_count", evidenceSampleClipCount);
     S("evidence_sample_max_mib", evidenceSampleMaxMiB);
     S("record_enabled", recordEnabled);
+    S("layer3_vehicle_enabled", layer3VehicleEnabled);
+    S("layer3_sample_fps", layer3SampleFps);
+    S("layer3_save_rejected", layer3SaveRejected);
+    S("layer3_archive_insufficient", layer3SaveRejected);
+    S("layer3_model_path", layer3ModelPath);
+    S("layer3_reid_enabled", layer3ReIdEnabled);
+    S("layer3_reid_model_path", layer3ReIdModelPath);
     S("record_destination", recordDestination);
     S("record_server_url_env", recordServerUrlEnv);
     S("record_token_env", recordTokenEnv);

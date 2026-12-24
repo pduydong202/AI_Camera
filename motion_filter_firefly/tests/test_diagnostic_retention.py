@@ -32,12 +32,14 @@ class RetentionTest(unittest.TestCase):
         active = self.put(self.run / "cameras/cam.log")
         session = self.output / f"cam/sessions/20261201T130000.000000Z_pid{os.getpid()}"
         csv = self.put(session / "events.csv")
+        l3_active = self.put(session / "layer3_events.csv")
+        l3_closed = self.put(session / "layer3_events.csv.1")
         video = self.put(session / "clips/event_001.mp4")
         unrelated, _ = self.make_run("20261101T123456_pid90")
         old = self.put(unrelated / "cameras/cam.log")
         maintain(self.run, self.output, budget=1, reserve=0)
-        self.assertFalse(closed.exists())
-        self.assertTrue(all(path.exists() for path in (active, csv, video, old)))
+        self.assertFalse(closed.exists() or l3_closed.exists())
+        self.assertTrue(all(path.exists() for path in (active, csv, l3_active, video, old)))
         self.assertTrue((self.run / ".low_space").exists())
         maintain(self.run, self.output, reserve=0)
         self.assertFalse((self.run / ".low_space").exists())
@@ -49,12 +51,16 @@ class RetentionTest(unittest.TestCase):
         archive = self.put(self.root / "evidence" / (earlier.name + ".tar.gz"))
         session = media / "cam/sessions/20261101T130000.000000Z_pid99"
         table = self.put(session / "events.csv")
+        l3_table = self.put(session / "layer3_events.csv.2")
+        model_hash = self.put(earlier / "layer3_model_sha256.txt")
+        reid_hash = self.put(earlier / "layer3_reid_model_sha256.txt")
         clip = self.put(session / "clips/event_001.mp4")
         abandoned = self.put(self.output / "cam/sessions/20261201T130000.000000Z_pid99999999/events.csv")
-        for path in (archive, log, table, abandoned):
+        sudo_marker = self.put(earlier / ".no_npu_sudo")
+        for path in (archive, log, table, l3_table, model_hash, reid_hash, abandoned, sudo_marker):
             os.utime(path, (100, 100))
         maintain(self.run, self.output, reserve=0, now=101 + MAX_AGE)
-        self.assertFalse(any(path.exists() for path in (earlier, archive, table, abandoned.parent)))
+        self.assertFalse(any(path.exists() for path in (earlier, archive, table, l3_table, abandoned.parent)))
         self.assertTrue(clip.exists())
         self.assertFalse((media / MARKER).exists())
 

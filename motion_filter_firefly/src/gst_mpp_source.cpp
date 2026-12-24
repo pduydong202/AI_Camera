@@ -18,7 +18,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -315,7 +317,10 @@ void GstMppSource::start() {
     stopRequested_.store(false);
     eos_.store(false);
     hasError_.store(false);
+    governorCutPct_.store(0, std::memory_order_relaxed);
+    liveBudget_.setTargetFps(cfg_.analysisTargetFps);
     liveBudget_.reset();
+    lastDecodedEndNs_ = 0;
     lastPulledSequence_ = 0;
 
     const GstStateChangeReturn ret =
@@ -344,10 +349,22 @@ std::string GstMppSource::errorMessage() const {
 }
 
 void GstMppSource::busLoop() {
+    // Poll independently of decoded frames, even while an RTSP camera stalls.
+    // Only the main analysis thread ever mutates the token bucket or AI gate.
+    std::optional<layer0::ResourceGovernor> governor;
+    if (isRtsp_ && cfg_.governorEnabled)
+        governor.emplace(cfg_, std::cout);
     while (!stopping()) {
+        GstClockTime timeout = static_cast<GstClockTime>(cfg_.sourcePollTimeoutMs) * GST_MSECOND;
+        if (governor) {
+            const auto next = governor->poll(SourceClock::now());
+            governorCutPct_.store(governor->cutPct(), std::memory_order_relaxed);
+            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                next - SourceClock::now()).count();
+            timeout = std::min(timeout, static_cast<GstClockTime>(std::max<std::int64_t>(0, remaining)));
+        }
         GstMessage* msg = gst_bus_timed_pop_filtered(
-            static_cast<GstBus*>(bus_),
-            static_cast<GstClockTime>(cfg_.sourcePollTimeoutMs) * GST_MSECOND,
+            static_cast<GstBus*>(bus_), timeout,
             static_cast<GstMessageType>(GST_MESSAGE_ERROR | GST_MESSAGE_EOS));
         if (msg == nullptr)
             continue;
@@ -514,10 +531,8 @@ bool GstMppSource::pullGrayFrame(GrayFrame& out) {
             rgaOutputBuffer_.assign(bytes, 0x80);
         }
 
-        // Preserve every encoded packet for recording, but only map/RGA-resize
-        // frames selected by the shared analysis_target_fps policy. This keeps
-        // analysis_target_fps in YAML and avoids spending map/RGA work on frames
-        // that the motion core will not use.
+        // Apply the live analysis budget before map/RGA. Encoded recording
+        // and PTS normalization still see every packet.
         const std::int64_t rawDurationNs = toNs(GST_BUFFER_DURATION(buffer));
         std::int64_t durationNs = rawDurationNs;
         if (durationNs <= 0)
@@ -525,6 +540,7 @@ bool GstMppSource::pullGrayFrame(GrayFrame& out) {
         const std::int64_t rawPtsNs = toNs(GST_BUFFER_PTS(buffer));
         const std::int64_t previousUsedPtsNs = lastAnalysisPtsNs_;
         const std::int64_t ptsNs = normalizeAnalysisPts(rawPtsNs, durationNs, cachedFps_);
+        lastDecodedEndNs_ = ptsNs + std::min(durationNs, std::numeric_limits<std::int64_t>::max() - ptsNs);
         if (measure && rawPtsNs != ptsNs)
             ++out.timing.ptsRepaired;
         if (measure) {
@@ -532,11 +548,14 @@ bool GstMppSource::pullGrayFrame(GrayFrame& out) {
                                                            rawDurationNs, durationNs,
                                                            toNs(GST_BUFFER_DTS(buffer))));
         }
+        // Keep the two rates from one decision together on the accepted frame.
+        out.rates = layer0::ratesFor(cfg_, governorCutPct_.load(std::memory_order_relaxed));
         if (cfg_.analysisSamplingEnabled != 0) {
             if (isRtsp_) {
                 // Bound live CPU work by wall time with configurable burst
                 // credit independent of the stored queue. This limiter does not
                 // rewrite timestamps; existing normalization stays in place.
+                liveBudget_.setTargetFps(out.rates.analysisFps);
                 if (!liveBudget_.allow(monotonicNs())) {
                     if (measure)
                         ++out.timing.skipped;
@@ -665,11 +684,16 @@ bool GstMppSource::pullGrayFrame(GrayFrame& out) {
 
         releaseMapped();
 
-        // Expose only the resized NV12 Y plane. The Mat is a lightweight view
-        // over rgaOutputBuffer_; it remains valid until the next pullGrayFrame()
-        // call on this source, which is after the motion core finishes this frame.
+        // These views stay valid until the next pullGrayFrame(). The motion
+        // core uses Y, and the enabled AI gate can copy Y and UV on demand.
         out.image = cv::Mat(cachedAnalysisSize_.height, cachedAnalysisSize_.width, CV_8UC1,
                             rgaOutputBuffer_.data(), static_cast<std::size_t>(rgaOutputStride_));
+        if (cfg_.layer3VehicleEnabled) {
+            auto* uv = rgaOutputBuffer_.data() +
+                       static_cast<std::size_t>(rgaOutputStride_) * rgaOutputHeightStride_;
+            out.uv = cv::Mat(cachedAnalysisSize_.height / 2, cachedAnalysisSize_.width / 2,
+                             CV_8UC2, uv, static_cast<std::size_t>(rgaOutputStride_));
+        }
         out.durationNs = durationNs;
         out.ptsNs = ptsNs;
         out.sourceWidth = cachedWidth_;

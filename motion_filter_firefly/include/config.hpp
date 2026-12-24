@@ -16,8 +16,23 @@ struct Config {
     // Additional bounded live-rate credit, independent of decoded queue size.
     // All configuration keys are explicit in config.yaml.
     int analysisRateBurstMs = 0;
+    // Layer 0 controls live sampling only. Rates above remain the upper bounds.
+    int governorEnabled = 1;
+    double governorSocLimitC = 75.0;
+    double governorRamLimitPct = 85.0;
     // Optional implementation optimization; no new detection threshold.
     int analysisSparseL3Enabled = 0;
+    int layer3VehicleEnabled = 0;
+    int layer3SaveRejected = 0;
+    int layer3SnapshotEnabled = 1;
+    std::string layer3ModelPath;
+    double layer3SampleFps = 5.0;
+    int layer3PersonEnabled = 0;
+    int layer3ReIdEnabled = 0;
+    std::string layer3ReIdModelPath;
+    std::string layer3ReIdModelId;
+    std::string layer3ReIdTarget = "person";
+    int layer3ReIdMaxEntries = 1024;
     int opencvThreads;
     std::string mainCpuList;
     double fallbackFps;
@@ -111,7 +126,7 @@ struct Config {
     // Launcher/measurement settings are exported by --runtime-settings after
     // the same strict validation used by the camera workers.
     int statusIntervalSec = 10;
-    int systemSampleIntervalSec = 60;
+    int systemSampleIntervalSec = 5;
     int affinitySnapshotAfterSec = 15;
     int launcherPollMs = 1000;
     int evidenceSampleClipCount = 2;

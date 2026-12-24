@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""LAN/VPN event receiver. Python 3.10+, ffprobe, GStreamer; no Python packages required."""
+"""LAN/VPN event receiver. Python 3.10+, ffprobe and GStreamer, with optional FAISS search."""
 import argparse
 import datetime as dt
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,17 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from fmp4_timing import FragmentError, repair_streaming_defaults
+from reid import (ArchiveIndex, CLASS_NAME, IDENTITY_FIELDS, MAX_SNAPSHOT_METADATA_BYTES,
+                  decode_embedding)
+
+
+EVENT_KEY_PATTERN = (r"([A-Za-z0-9_-]{1,100})/([A-Za-z0-9_-]{1,100})/"
+                     r"([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/([1-9][0-9]{0,19})")
+EVENT_KEY = re.compile(EVENT_KEY_PATTERN)
+EVENT_PATH = re.compile(r"/v1/events/" + EVENT_KEY_PATTERN + r"\.(mp4|jpg)")
+MAX_SNAPSHOT_BYTES = 64 * 1024
+MAX_SNAPSHOT_PIXELS = 16 * 1024**2
+MAX_SEARCH_REQUEST_BYTES = 2048
 
 
 class Rejected(Exception):
@@ -45,6 +57,70 @@ def file_sha256(path):
         for data in iter(lambda: stream.read(65536), b""):
             digest.update(data)
     return digest.hexdigest()
+
+
+def validate_snapshot(jpeg):
+    if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
+        raise Rejected(422, "incomplete JPEG")
+    command = ["ffprobe", "-v", "error", "-f", "mjpeg", "-max_pixels", str(MAX_SNAPSHOT_PIXELS),
+               "-show_entries", "frame=width,height", "-of", "json", "-i", "pipe:0"]
+    try:
+        result = subprocess.run(command, input=jpeg, capture_output=True, timeout=5, check=True)
+        frames = json.loads(result.stdout)["frames"]
+        if result.stderr or len(frames) != 1:
+            raise ValueError("expected one decodable JPEG frame")
+        width, height = frames[0]["width"], frames[0]["height"]
+        if min(width, height) <= 0 or width * height > MAX_SNAPSHOT_PIXELS:
+            raise ValueError("invalid JPEG dimensions")
+    except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        raise Rejected(422, "JPEG validation failed", media_failure(exc)) from exc
+
+
+def store_snapshot(root, key, jpeg, metadata):
+    device, camera, session, event = key
+    parent = root / "_snapshots" / device / camera / session
+    final = parent / event
+
+    def identical_retry():
+        try:
+            with (final / "snapshot.json").open("rb") as stream:
+                existing = json.loads(stream.read(MAX_SNAPSHOT_METADATA_BYTES + 1))
+            with (final / "snapshot.jpg").open("rb") as stream:
+                previous_jpeg = stream.read(MAX_SNAPSHOT_BYTES + 1)
+            if all(existing.get(field) == value for field, value in metadata.items()) and previous_jpeg == jpeg:
+                return False
+        except (OSError, ValueError, AttributeError):
+            pass
+        raise Rejected(409, "snapshot already exists with different data")
+
+    if final.exists():
+        return identical_retry()
+    validate_snapshot(jpeg)
+    parent.mkdir(parents=True, exist_ok=True)
+    staging = parent / f".{event}-{uuid.uuid4().hex}.part"
+    staging.mkdir()
+    try:
+        with (staging / "snapshot.jpg").open("xb") as stream:
+            stream.write(jpeg)
+            stream.flush()
+            os.fsync(stream.fileno())
+        record = dict(metadata, received_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+        with (staging / "snapshot.json").open("x", encoding="utf-8") as stream:
+            json.dump(record, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            # Both files become visible together. A concurrent PUT cannot replace a
+            # published, nonempty directory, and can still get an idempotent ACK.
+            staging.rename(final)
+        except OSError:
+            if not final.exists():
+                raise
+            return identical_retry()
+        return True
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def is_fragmented_mp4(path):
@@ -128,9 +204,10 @@ def finalize_mp4(path):
         repairs = repair_streaming_defaults(path)
         # Keep the sender's microsecond resolution; an automatic timescale can
         # merge distinct close timestamps during this otherwise lossless remux.
-        subprocess.run(["gst-launch-1.0", "-q", "filesrc", "location=" + json.dumps(str(path)),
+        # Keep property values quoted for GStreamer, which does not decode JSON Unicode escapes.
+        subprocess.run(["gst-launch-1.0", "-q", "filesrc", "location=" + json.dumps(str(path), ensure_ascii=False),
                         "!", "qtdemux", "name=demux", "demux.video_0", "!", "mp4mux", "faststart=true", "trak-timescale=1000000",
-                        "!", "filesink", "location=" + json.dumps(str(normalized))],
+                        "!", "filesink", "location=" + json.dumps(str(normalized), ensure_ascii=False)],
                        capture_output=True, timeout=10, check=True)
         result = inspect_mp4(normalized, strict_timing=True)
         normalized.replace(path)
@@ -147,7 +224,8 @@ class Receiver(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, root, token, max_bytes=512 * 1024**2, timeout=15,
-                 max_uploads=16, max_seconds=3600, keep_failed_count=0, keep_failed_max_mib=32):
+                 max_uploads=16, max_seconds=3600, keep_failed_count=0, keep_failed_max_mib=32,
+                 reid_search=False):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         if not token or not token.isascii() or any(c in token for c in "\r\n"):
@@ -168,6 +246,7 @@ class Receiver(ThreadingHTTPServer):
         self.keep_failed_count = keep_failed_count
         self.keep_failed_max_bytes = keep_failed_max_mib * 1024**2
         self.failed_lock = threading.Lock()
+        self.reid_index = ArchiveIndex(self.root, EVENT_KEY) if reid_search else None
         super().__init__(address, Handler)
 
     def preserve_failed(self, staging, key, error):
@@ -252,6 +331,44 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200 if self.path == "/health" else 404,
                    {"status": "ok"} if self.path == "/health" else {"error": "not found"})
 
+    def do_POST(self):
+        if self.path != "/v1/reid/search":
+            self.reply(404, {"error": "not found"})
+            return
+        try:
+            if not self.authorized():
+                raise Rejected(401, "unauthorized")
+            if self.server.reid_index is None:
+                raise Rejected(503, "Re-ID search is disabled")
+            content_type = self.headers.get_all("Content-Type", [])
+            if len(content_type) != 1 or content_type[0].split(";", 1)[0].strip().lower() != "application/json":
+                raise Rejected(415, "expected application/json")
+            try:
+                request = json.loads(self.read_fixed_body(MAX_SEARCH_REQUEST_BYTES, "search request"))
+            except (ValueError, RecursionError) as exc:
+                raise Rejected(400, "invalid Re-ID search JSON") from exc
+            if not isinstance(request, dict):
+                raise Rejected(400, "expected a Re-ID search object")
+            key = tuple(request.get(field) for field in IDENTITY_FIELDS)
+            if not all(isinstance(part, str) for part in key) or not EVENT_KEY.fullmatch("/".join(key)):
+                raise Rejected(400, "invalid Re-ID event identity")
+            top_k = request.get("top_k", 10)
+            cross_camera = request.get("cross_camera", False)
+            min_similarity = request.get("min_similarity", -1.0)
+            if (type(top_k) is not int or not 1 <= top_k <= 50 or type(cross_camera) is not bool
+                    or type(min_similarity) not in (int, float) or not -1.0 <= min_similarity <= 1.0):
+                raise Rejected(400, "invalid Re-ID search options")
+            result = self.server.reid_index.search(key, top_k, cross_camera, min_similarity)
+            if result is None:
+                raise Rejected(404, "event has no searchable Re-ID embedding")
+            self.reply(200, result)
+        except Rejected as exc:
+            self.safe_error(exc.status, exc.message)
+        except (socket.timeout, TimeoutError):
+            self.safe_error(408, "search request timeout")
+        except (OSError, RuntimeError, MemoryError):
+            self.safe_error(503, "Re-ID index temporarily unavailable")
+
     def handle_expect_100(self):
         # The sender suppresses Expect. Do not accept an unauthenticated body.
         if not self.authorized():
@@ -263,6 +380,90 @@ class Handler(BaseHTTPRequestHandler):
         values = self.headers.get_all("Authorization", [])
         return len(values) == 1 and hmac.compare_digest(
             values[0].encode("utf-8"), ("Bearer " + self.server.token).encode("ascii"))
+
+    def snapshot_header(self, name):
+        values = self.headers.get_all("X-Snapshot-" + name, [])
+        if len(values) != 1 or len(values[0]) > 64:
+            raise Rejected(400, "missing, duplicate or invalid snapshot header")
+        return values[0]
+
+    def read_snapshot_metadata(self):
+        label = self.snapshot_header("Class")
+        pts = self.snapshot_header("Frame-Pts-Ns")
+        bbox = self.snapshot_header("Bbox")
+        try:
+            confidence = float(self.snapshot_header("Confidence"))
+            laplacian = float(self.snapshot_header("Laplacian"))
+        except ValueError as exc:
+            raise Rejected(400, "invalid snapshot score") from exc
+        if not (0 <= confidence <= 1 and math.isfinite(laplacian) and laplacian >= 0):
+            raise Rejected(400, "invalid snapshot score")
+        if not CLASS_NAME.fullmatch(label):
+            raise Rejected(400, "invalid snapshot class")
+        if not re.fullmatch(r"[0-9]{1,20}", pts) or int(pts) >= 2**64:
+            raise Rejected(400, "invalid snapshot timestamp")
+        if not re.fullmatch(r"[0-9]{1,5}(?:,[0-9]{1,5}){3}", bbox):
+            raise Rejected(400, "invalid snapshot box")
+        box = list(map(int, bbox.split(",")))
+        if min(box[2:]) < 1 or max(box) > 65535:
+            raise Rejected(400, "invalid snapshot box")
+        metadata = {"class": label, "confidence": confidence, "laplacian_score": laplacian,
+                    "frame_pts_ns": int(pts), "bbox": box}
+        models = self.headers.get_all("X-ReID-Model", [])
+        embeddings = self.headers.get_all("X-ReID-Embedding", [])
+        if models or embeddings:
+            if len(models) != 1 or len(embeddings) != 1:
+                raise Rejected(400, "Re-ID requires one model and embedding header")
+            try:
+                decode_embedding(models[0], embeddings[0])
+            except ValueError as exc:
+                raise Rejected(400, str(exc)) from exc
+            metadata["reid"] = {"model": models[0], "embedding": embeddings[0]}
+        return metadata
+
+    def read_fixed_body(self, max_bytes, subject):
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding", []) or len(lengths) > 1:
+            raise Rejected(400, f"{subject} requires a single fixed body length")
+        if not lengths:
+            raise Rejected(411, "content length required")
+        if not re.fullmatch(r"[0-9]{1,16}", lengths[0]) or int(lengths[0]) == 0:
+            raise Rejected(400, f"invalid {subject} content length")
+        length = int(lengths[0])
+        if length > max_bytes:
+            raise Rejected(413, f"{subject} exceeds byte limit")
+        body = bytearray()
+        deadline = time.monotonic() + min(self.server.max_seconds, self.server.timeout)
+        try:
+            while len(body) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Rejected(408, f"{subject} exceeds duration limit")
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(length - len(body))
+                if not chunk:
+                    raise Rejected(400, f"{subject} upload interrupted")
+                body.extend(chunk)
+        finally:
+            self.connection.settimeout(self.server.timeout)
+        return bytes(body)
+
+    def receive_snapshot(self, device, camera, session, event):
+        if [value.lower() for value in self.headers.get_all("Content-Type", [])] != ["image/jpeg"]:
+            raise Rejected(415, "expected image/jpeg")
+        metadata = self.read_snapshot_metadata()
+        jpeg = self.read_fixed_body(min(MAX_SNAPSHOT_BYTES, self.server.max_bytes), "snapshot")
+        count, digest = len(jpeg), hashlib.sha256(jpeg).hexdigest()
+        metadata.update(status="ready", device=device, camera=camera, session=session,
+                        event=event, bytes=count, sha256=digest)
+        key = (device, camera, session, event)
+        created = store_snapshot(self.server.root, key, jpeg, metadata)
+        if "reid" in metadata and self.server.reid_index is not None:
+            self.server.reid_index.notify_snapshot(key, created)
+        if created:
+            print(f"[SNAPSHOT READY] device={device} camera={camera} session={session} "
+                  f"event={event} bytes={count}", flush=True)
+        self.reply(201 if created else 200, {"status": "ready", "bytes": count, "sha256": digest})
 
     def copy_body(self, stream):
         lengths = self.headers.get_all("Content-Length", [])
@@ -330,14 +531,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.authorized():
                 raise Rejected(401, "unauthorized")
-            match = re.fullmatch(
-                r"/v1/events/([A-Za-z0-9_-]{1,100})/([A-Za-z0-9_-]{1,100})/"
-                r"([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/([1-9][0-9]{0,19})\.mp4", self.path)
+            match = EVENT_PATH.fullmatch(self.path)
             if not match:
                 raise Rejected(400, "invalid event path")
+            device, camera, session, event, extension = match.groups()
+            if extension == "jpg":
+                self.receive_snapshot(device, camera, session, event)
+                return
             if self.headers.get("Content-Type", "").lower() != "video/mp4":
                 raise Rejected(415, "expected video/mp4")
-            device, camera, session, event = match.groups()
             key = (device, camera, session, event)
             print(f"[UPLOAD START] camera={camera} session={session} event={event} client={self.client_address[0]}:{self.client_address[1]}", flush=True)
             parent = self.server.root / device / camera / session
@@ -363,7 +565,9 @@ class Handler(BaseHTTPRequestHandler):
                       f"fragments={repairs['fragments_fixed']} "
                       f"duration_defaults={repairs['duration_defaults_restored']} "
                       f"size_defaults={repairs['size_defaults_restored']}", flush=True)
-            with video.open("rb") as stream:
+            # Windows requires a writable descriptor even though fsync only
+            # flushes the finalized file.
+            with video.open("r+b") as stream:
                 os.fsync(stream.fileno())
             metadata = {"status": "ready", "device": device, "camera": camera,
                         "session": session, "event": event, "upload_bytes": count,
@@ -424,12 +628,19 @@ def main():
                         help="opt-in: retain at most N completed rejected uploads for diagnosis")
     parser.add_argument("--keep-failed-max-mib", type=int, default=32,
                         help="total disk budget for rejected-upload diagnostics across restarts")
+    parser.add_argument("--reid-search", action="store_true",
+                        default=os.environ.get("RECEIVER_REID_SEARCH") == "1",
+                        help="enable authenticated search over stored embeddings (requires faiss-cpu)")
     args = parser.parse_args()
     if not shutil.which("ffprobe") or not shutil.which("gst-launch-1.0"):
         parser.error("install ffmpeg and GStreamer tools/good/bad plugins first")
-    with Receiver((args.host, args.port), args.output, os.environ.get("VIDEO_SERVER_TOKEN", ""),
-                  args.max_mib * 1024**2, args.timeout, args.max_uploads, args.max_seconds,
-                  args.keep_failed_count, args.keep_failed_max_mib) as server:
+    try:
+        receiver = Receiver((args.host, args.port), args.output, os.environ.get("VIDEO_SERVER_TOKEN", ""),
+                            args.max_mib * 1024**2, args.timeout, args.max_uploads, args.max_seconds,
+                            args.keep_failed_count, args.keep_failed_max_mib, reid_search=args.reid_search)
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    with receiver as server:
         print(f"[LISTEN] {args.host}:{server.server_port} output={server.root}", flush=True)
         try:
             server.serve_forever()

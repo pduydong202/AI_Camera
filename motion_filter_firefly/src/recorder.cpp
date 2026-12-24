@@ -1,8 +1,8 @@
 #include "recorder.hpp"
+#include "layer4/video_delivery.hpp"
 #include "log_line.hpp"
 
 #include <gst/app/gstappsrc.h>
-#include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 
 #include <algorithm>
@@ -49,7 +49,14 @@ GstClockTime rebaseTime(std::int64_t value, std::int64_t base) {
 } // namespace
 
 AsyncClipWriter::AsyncClipWriter(const Config& cfg)
-    : cfg_(cfg), queue_(static_cast<std::size_t>(std::max(1, cfg.writerQueueMaxMessages))) {}
+    : cfg_(cfg), queue_(static_cast<std::size_t>(std::max(1, cfg.writerQueueMaxMessages))) {
+    if (cfg_.recordDestination == "http") {
+        delivery_ = std::make_unique<layer4::VideoDelivery>(layer4::VideoDeliveryConfig{
+            cfg_.recordServerUrl, cfg_.recordToken, cfg_.recordDeviceId, cfg_.recordCameraId,
+            cfg_.recordSessionId, static_cast<std::size_t>(cfg_.httpBufferMaxMiB) * 1024U * 1024U,
+            cfg_.httpTimeoutSec, cfg_.httpFragmentMs});
+    }
+}
 
 AsyncClipWriter::~AsyncClipWriter() {
     close();
@@ -65,19 +72,25 @@ void AsyncClipWriter::start() {
 }
 
 void AsyncClipWriter::close() {
-    if (!started_)
-        return;
-    if (cfg_.recordDestination == "http")
-        shutdownDeadlineNs_ = writerNowNs() + static_cast<std::int64_t>(
-            std::max(1.0, cfg_.rtspShutdownTimeoutSec - 2.0) * 1e9);
-    queue_.close();
-    if (thread_.joinable())
-        thread_.join();
-    started_ = false;
+    if (started_) {
+        if (delivery_)
+            shutdownDeadlineNs_ = writerNowNs() + static_cast<std::int64_t>(
+                std::max(1.0, cfg_.rtspShutdownTimeoutSec - 2.0) * 1e9);
+        queue_.close();
+        if (thread_.joinable())
+            thread_.join();
+        started_ = false;
+    }
+    if (delivery_) delivery_->abortPending();
 }
 
 bool AsyncClipWriter::beginClip(std::uint64_t eventId, const std::string& codec,
                                 const std::vector<std::shared_ptr<EncodedPacket>>& preRoll) {
+    if (!registerDelivery(eventId)) return false;
+    if (delivery_ && preRoll.empty()) {
+        delivery_->failEvent(eventId, "no_keyframe");
+        return false;
+    }
     Message m;
     m.type = MessageType::Start;
     m.eventId = eventId;
@@ -104,28 +117,47 @@ bool AsyncClipWriter::endClip(std::uint64_t eventId) {
     return enqueue(std::move(m));
 }
 
-void AsyncClipWriter::dropEvent(std::uint64_t eventId, const char* reason) {
-    // A missing packet/Stop invalidates the queued prefix too. Discard pending
-    // events through this ID to recover promptly instead of replaying stale data.
-    auto previous = abortedThrough_.load();
-    while (previous < eventId) {
-        if (abortedThrough_.compare_exchange_weak(previous, eventId)) {
-            ++lostEvents_;
-            LogLine(std::cerr) << "[SEND FAILED] event=" << eventId << " reason=" << reason
-                               << " discard_pending_through=" << eventId << " replay_available=0\n";
-            break;
-        }
+bool AsyncClipWriter::saveLocalClip(std::uint64_t eventId, const std::string& codec,
+                                    std::vector<std::shared_ptr<EncodedPacket>> packets) {
+    if (delivery_ || packets.empty() || hasError())
+        return false;
+    Message m;
+    m.type = MessageType::SaveLocal;
+    m.eventId = eventId;
+    m.codec = codec;
+    m.preRoll = std::move(packets);
+    const auto limit = static_cast<std::size_t>(cfg_.writerQueueMaxMiB) * 1024U * 1024U;
+    for (const auto& packet : m.preRoll) {
+        if (packet->data.size() > limit - m.bytes)
+            return false;
+        m.bytes += packet->data.size();
     }
+    return enqueue(std::move(m));
 }
 
+bool AsyncClipWriter::registerDelivery(std::uint64_t eventId) {
+    return !delivery_ || delivery_->registerEvent(eventId);
+}
+
+void AsyncClipWriter::failDelivery(std::uint64_t eventId, const char* reason) {
+    if (delivery_) delivery_->failEvent(eventId, reason);
+}
+
+std::uint64_t AsyncClipWriter::sentEvents() const { return delivery_ ? delivery_->sentEvents() : 0; }
+std::uint64_t AsyncClipWriter::lostEvents() const { return delivery_ ? delivery_->lostEvents() : 0; }
+std::uint64_t AsyncClipWriter::unconfirmedEvents() const { return delivery_ ? delivery_->unconfirmedEvents() : 0; }
+
 bool AsyncClipWriter::enqueue(Message m) {
-    if (cfg_.recordDestination != "http") return queue_.push(std::move(m));
-    if (m.eventId <= abortedThrough_.load()) return false;
+    if (!delivery_ && m.type != MessageType::SaveLocal) return queue_.push(std::move(m));
+    if (delivery_ && delivery_->isAborted(m.eventId)) {
+        delivery_->dropEvent(m.eventId, "backlog_discarded");
+        return false;
+    }
     const auto limit = static_cast<std::size_t>(cfg_.writerQueueMaxMiB) * 1024U * 1024U;
     auto current = queuedBytes_.load();
     do {
         if (m.bytes > limit || current > limit - m.bytes) {
-            dropEvent(m.eventId, "packet byte budget exceeded");
+            if (delivery_) delivery_->dropEvent(m.eventId, "writer_queue_bytes");
             return false;
         }
     } while (!queuedBytes_.compare_exchange_weak(current, current + m.bytes));
@@ -133,7 +165,7 @@ bool AsyncClipWriter::enqueue(Message m) {
     const auto event = m.eventId;
     if (queue_.tryPush(std::move(m))) return true;
     queuedBytes_.fetch_sub(bytes);
-    dropEvent(event, "packet queue full or closed");
+    if (delivery_) delivery_->dropEvent(event, "writer_queue_full_or_closed");
     return false;
 }
 
@@ -156,11 +188,13 @@ void AsyncClipWriter::run() {
     try {
         Message m;
         while (queue_.pop(m)) {
-            const bool http = cfg_.recordDestination == "http";
-            if (http) {
+            const bool http = delivery_ != nullptr;
+            const bool saveLocal = m.type == MessageType::SaveLocal;
+            if (http || saveLocal)
                 queuedBytes_.fetch_sub(m.bytes);
-                if (m.eventId <= abortedThrough_.load()) {
-                    if (pipeline_ && activeEventId_ <= abortedThrough_.load()) {
+            if (http) {
+                if (delivery_->isAborted(m.eventId)) {
+                    if (pipeline_ && delivery_->isAborted(activeEventId_)) {
                         httpSessionFailed_ = true;
                         closeSession();
                     }
@@ -169,10 +203,11 @@ void AsyncClipWriter::run() {
             }
             switch (m.type) {
             case MessageType::Start:
+            case MessageType::SaveLocal:
                 if (http && shutdownDeadlineNs_ != 0 &&
                     writerNowNs() + static_cast<std::int64_t>(
                         (cfg_.writerEosTimeoutSec + cfg_.httpTimeoutSec + 1) * 1e9) >= shutdownDeadlineNs_) {
-                    dropEvent(m.eventId, "shutdown budget exhausted; backlog discarded");
+                    delivery_->dropEvent(m.eventId, "shutdown_deadline");
                     break;
                 }
                 if (pipeline_ != nullptr)
@@ -183,7 +218,7 @@ void AsyncClipWriter::run() {
                     for (const auto& p : m.preRoll) {
                         if (!writePacket(p)) {
                             if (http) {
-                                dropEvent(m.eventId, sessionError_.c_str());
+                                delivery_->dropEvent(m.eventId, sessionFailureReason_, true);
                                 httpSessionFailed_ = true;
                                 closeSession();
                             } else fail("Cannot write pre-roll packet");
@@ -191,16 +226,18 @@ void AsyncClipWriter::run() {
                         }
                     }
                 } else if (!m.preRoll.empty()) {
-                    if (http) dropEvent(m.eventId, "cannot open HTTP event writer");
+                    if (http) delivery_->dropEvent(m.eventId, "writer_open");
                     else fail("Cannot open encoded clip writer");
                 }
+                if (saveLocal && !hasError())
+                    closeSession();
                 break;
 
             case MessageType::Packet:
                 if (pipeline_ != nullptr && m.eventId == activeEventId_) {
                     if (!writePacket(m.packet)) {
                         if (http) {
-                            dropEvent(m.eventId, sessionError_.c_str());
+                            delivery_->dropEvent(m.eventId, sessionFailureReason_, true);
                             httpSessionFailed_ = true;
                             closeSession();
                         } else fail("Cannot write encoded packet");
@@ -223,8 +260,13 @@ void AsyncClipWriter::run() {
         fail("Unknown encoded writer exception");
     }
     try {
-        if (pipeline_ != nullptr)
+        if (pipeline_ != nullptr) {
+            if (delivery_) {
+                sessionFailureReason_ = "session_abort";
+                httpSessionFailed_ = true;
+            }
             closeSession();
+        }
     } catch (const std::exception& e) {
         fail(e.what());
     }
@@ -240,7 +282,7 @@ bool AsyncClipWriter::openSession(const Message& msg) {
     const std::string filePath = eventFilename(cfg_.outputRoot, msg.eventId);
     const std::string parser = (msg.codec == "h265") ? "h265parse" : "h264parse";
 
-    const bool http = cfg_.recordDestination == "http";
+    const bool http = delivery_ != nullptr;
     // Preserve close, distinct RTP presentation times at microsecond resolution.
     // Use the same track resolution when the receiver remuxes the upload.
     const std::string pipelineText =
@@ -251,9 +293,7 @@ bool AsyncClipWriter::openSession(const Message& msg) {
         "! " +
         parser +
         " " +
-        (http ? "! mp4mux trak-timescale=1000000 fragment-duration=" + std::to_string(cfg_.httpFragmentMs) +
-                    " streamable=true ! appsink name=upload_sink emit-signals=true sync=false "
-                    "max-buffers=1 drop=false wait-on-eos=false"
+        (http ? delivery_->muxerAndSink()
               : "! mp4mux trak-timescale=1000000 faststart=true ! filesink location=" + quoteGst(filePath + ".part") +
                     " sync=false");
 
@@ -287,34 +327,14 @@ bool AsyncClipWriter::openSession(const Message& msg) {
 
     GstBus* bus = gst_element_get_bus(pipeline);
     if (http) {
-        const auto url = cfg_.recordServerUrl + "/v1/events/" + cfg_.recordDeviceId + "/" +
-                         cfg_.recordCameraId + "/" + cfg_.recordSessionId + "/" +
-                         std::to_string(msg.eventId) + ".mp4";
         try {
-            upload_ = std::make_unique<HttpUpload>(url, cfg_.recordToken,
-                static_cast<std::size_t>(cfg_.httpBufferMaxMiB) * 1024U * 1024U,
-                cfg_.httpTimeoutSec);
+            delivery_->startUpload(pipeline, msg.eventId);
         } catch (...) {
             gst_object_unref(bus);
             gst_object_unref(srcElement);
             gst_object_unref(pipeline);
             throw;
         }
-        GstElement* sink = gst_bin_get_by_name(GST_BIN(pipeline), "upload_sink");
-        g_signal_connect(sink, "new-sample", G_CALLBACK(+[](GstAppSink* s, gpointer p) -> GstFlowReturn {
-            GstSample* sample = gst_app_sink_pull_sample(s);
-            if (!sample) return GST_FLOW_ERROR;
-            GstBuffer* buffer = gst_sample_get_buffer(sample);
-            GstMapInfo map{};
-            bool ok = buffer && gst_buffer_map(buffer, &map, GST_MAP_READ);
-            if (ok) {
-                ok = static_cast<HttpUpload*>(p)->push(map.data, map.size);
-                gst_buffer_unmap(buffer, &map);
-            }
-            gst_sample_unref(sample);
-            return ok ? GST_FLOW_OK : GST_FLOW_ERROR;
-        }), upload_.get());
-        gst_object_unref(sink);
     }
     const GstStateChangeReturn stateRet = gst_element_set_state(pipeline, GST_STATE_PLAYING);
     if (stateRet == GST_STATE_CHANGE_FAILURE) {
@@ -323,7 +343,7 @@ bool AsyncClipWriter::openSession(const Message& msg) {
         gst_object_unref(srcElement);
         gst_element_set_state(pipeline, GST_STATE_NULL);
         gst_object_unref(pipeline);
-        upload_.reset();
+        if (delivery_) delivery_->resetUpload();
         return false;
     }
 
@@ -338,6 +358,7 @@ bool AsyncClipWriter::openSession(const Message& msg) {
     bus_ = bus;
     httpSessionFailed_ = false;
     sessionError_.clear();
+    sessionFailureReason_ = nullptr;
     finalPath_ = filePath;
     partialPath_ = filePath + ".part";
 
@@ -349,12 +370,13 @@ bool AsyncClipWriter::openSession(const Message& msg) {
 
 bool AsyncClipWriter::rejectPacket(const char* stage, const std::string& reason,
                                    std::size_t packetBytes) {
+    sessionFailureReason_ = stage;
     sessionError_ = std::string(stage) + ": " + reason;
     LogLine(std::cerr) << "[SEND DIAG] event=" << activeEventId_ << " stage=" << stage
         << " reason=" << reason << " packet_bytes=" << packetBytes
         << " writer_queue_bytes=" << queuedBytes_.load()
         << " appsrc_bytes=" << (appsrc_ ? gst_app_src_get_current_level_bytes(GST_APP_SRC(appsrc_)) : 0)
-        << " http_bytes=" << (upload_ ? upload_->queuedBytes() : 0) << '\n';
+        << " http_bytes=" << (delivery_ ? delivery_->queuedBytes() : 0) << '\n';
     return false;
 }
 
@@ -363,7 +385,7 @@ bool AsyncClipWriter::writePacket(const std::shared_ptr<EncodedPacket>& packet) 
         return rejectPacket("packet", "missing pipeline or empty packet", packet ? packet->data.size() : 0);
     if (lastPtsNs_ >= 0 && packet->ptsNs <= lastPtsNs_)
         return true;
-    if (upload_) {
+    if (delivery_) {
         if (auto* message = gst_bus_pop_filtered(static_cast<GstBus*>(bus_), GST_MESSAGE_ERROR)) {
             GError* error = nullptr;
             gchar* debug = nullptr;
@@ -375,7 +397,7 @@ bool AsyncClipWriter::writePacket(const std::shared_ptr<EncodedPacket>& packet) 
             gst_message_unref(message);
             return rejectPacket("muxer", reason + " detail=" + detail, packet->data.size());
         }
-        if (upload_->failed()) return rejectPacket("upload", upload_->error(), packet->data.size());
+        if (delivery_->uploadFailed()) return rejectPacket("upload", delivery_->uploadError(), packet->data.size());
         if (shutdownDeadlineNs_ != 0 && writerNowNs() >= shutdownDeadlineNs_)
             return rejectPacket("shutdown", "writer deadline reached", packet->data.size());
         const auto queued = gst_app_src_get_current_level_bytes(GST_APP_SRC(appsrc_));
@@ -414,10 +436,10 @@ void AsyncClipWriter::closeSession() {
     if (pipeline_ == nullptr)
         return;
 
-    const bool http = cfg_.recordDestination == "http";
+    const bool http = delivery_ != nullptr;
     const auto eventId = activeEventId_;
-    if (http && (httpSessionFailed_ || eventId <= abortedThrough_.load())) {
-        upload_->cancel();
+    if (http && (httpSessionFailed_ || !delivery_->beginCompletion(eventId))) {
+        delivery_->cancelUpload();
         httpSessionFailed_ = true;
     }
     gst_app_src_end_of_stream(GST_APP_SRC(appsrc_));
@@ -441,6 +463,7 @@ void AsyncClipWriter::closeSession() {
                                << "\n";
             if (http && sessionError_.empty())
                 sessionError_ = std::string("muxer: ") + (err ? err->message : "unknown");
+            if (!sessionFailureReason_) sessionFailureReason_ = "muxer";
             if (!http) fail(std::string("Encoded writer: ") + (err ? err->message : "unknown"));
             if (err)
                 g_error_free(err);
@@ -452,6 +475,7 @@ void AsyncClipWriter::closeSession() {
     } else if (!httpSessionFailed_) {
         LogLine(std::cerr) << "[REC] writer EOS timeout for event=" << activeEventId_ << "\n";
         sessionError_ = "muxer: EOS timeout";
+        sessionFailureReason_ = "muxer_eos_timeout";
         if (!http) fail("Encoded writer EOS timeout");
     } else {
         LogLine(std::cout) << "[REC] writer aborted event=" << activeEventId_ << " eos_wait_skipped=1\n";
@@ -463,26 +487,16 @@ void AsyncClipWriter::closeSession() {
     gst_object_unref(static_cast<GstBus*>(bus_));
     gst_object_unref(static_cast<GstElement*>(appsrc_));
     gst_object_unref(static_cast<GstElement*>(pipeline_));
-
-    if (http) {
-        if (!complete || httpSessionFailed_) upload_->cancel();
-        const double wait = shutdownDeadlineNs_ != 0
-            ? std::max(0.0, (shutdownDeadlineNs_ - writerNowNs()) / 1e9) : -1;
-        if (upload_->finish(wait) && complete && !httpSessionFailed_) {
-            ++sentEvents_;
-            LogLine(std::cout) << "[SEND READY] event=" << eventId << " confirmed_by_server=1\n";
-        } else {
-            const auto reason = sessionError_.empty() ? upload_->error()
-                : sessionError_ + " upload=" + upload_->error();
-            LogLine(std::cerr) << "[SEND DETAIL] event=" << eventId << " reason=" << reason << '\n';
-            dropEvent(eventId, reason.c_str());
-        }
-        upload_.reset();
-    }
-
     pipeline_ = nullptr;
     appsrc_ = nullptr;
     bus_ = nullptr;
+
+    if (http) {
+        const double wait = shutdownDeadlineNs_ != 0
+            ? std::max(0.0, (shutdownDeadlineNs_ - writerNowNs()) / 1e9) : -1;
+        delivery_->finishUpload(eventId, complete, httpSessionFailed_, wait, sessionError_, sessionFailureReason_);
+    }
+
     activeEventId_ = 0;
     baseTimeNs_ = 0;
     lastPtsNs_ = -1;
@@ -543,6 +557,30 @@ void EncodedRecorder::pushPacket(const std::shared_ptr<EncodedPacket>& packet) {
         writer_.pushPacket(activeEventId_, packet);
         lastForwardedPtsNs_ = packet->ptsNs;
     }
+    if (pendingEventId_ != 0)
+        retainPendingLocked(packet);
+}
+
+void EncodedRecorder::retainPendingLocked(const std::shared_ptr<EncodedPacket>& packet) {
+    if (!pendingPackets_.empty() && packet->ptsNs <= pendingPackets_.back()->ptsNs)
+        return;
+    const auto limit = static_cast<std::size_t>(cfg_.recordRingMaxMiB) * 1024U * 1024U;
+    // Keep the diagnostic clip intact up to the ring budget. On overflow,
+    // evict whole GOPs, or wait for a keyframe if one GOP exceeds the limit.
+    if (packet->data.size() > limit - pendingBytes_) {
+        auto first = pendingPackets_.begin();
+        while (first != pendingPackets_.end() &&
+               (packet->data.size() > limit - pendingBytes_ || !(*first)->keyframe)) {
+            pendingBytes_ -= (*first)->data.size();
+            ++first;
+        }
+        pendingPackets_.erase(pendingPackets_.begin(), first);
+        LogLine(std::cerr) << "[L3 CAPTURE] event=" << pendingEventId_ << " reason=history_trimmed\n";
+    }
+    if (packet->data.size() > limit || (pendingPackets_.empty() && !packet->keyframe))
+        return;
+    pendingPackets_.push_back(packet);
+    pendingBytes_ += packet->data.size();
 }
 
 std::vector<std::shared_ptr<EncodedPacket>>
@@ -581,13 +619,19 @@ void EncodedRecorder::startEvent(std::uint64_t eventId, std::int64_t eventStartP
         return;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (active_)
+    if (!writer_.registerDelivery(eventId))
         return;
+    if (active_) {
+        if (eventId != activeEventId_)
+            writer_.failDelivery(eventId, "recording_overlap");
+        return;
+    }
 
     const auto preRoll = selectPreRollLocked(eventStartPtsNs);
     if (preRoll.empty()) {
         LogLine(std::cerr) << "[REC] no keyframe in ring for event=" << eventId
                            << "; recording skipped\n";
+        writer_.failDelivery(eventId, "no_keyframe");
         return;
     }
 
@@ -599,11 +643,118 @@ void EncodedRecorder::startEvent(std::uint64_t eventId, std::int64_t eventStartP
     lastForwardedPtsNs_ = preRoll.back()->ptsNs;
 }
 
+bool EncodedRecorder::stageEvent(std::uint64_t eventId, std::int64_t eventStartPtsNs) {
+    if (!enabled() || eventId == 0)
+        return false;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (active_ || pendingEventId_ != 0)
+        return false;
+
+    auto preRoll = selectPreRollLocked(eventStartPtsNs);
+    if (preRoll.empty()) {
+        LogLine(std::cerr) << "[L3 CAPTURE] event=" << eventId << " reason=no_keyframe\n";
+        return false;
+    }
+
+    // The selected packets are a subset of the byte-bounded rolling buffer.
+    for (const auto& packet : preRoll)
+        pendingBytes_ += packet->data.size();
+    pendingPackets_ = std::move(preRoll);
+    pendingEventId_ = eventId;
+    return true;
+}
+
+bool EncodedRecorder::candidateHealthy(std::uint64_t eventId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return eventId != 0 && pendingEventId_ == eventId;
+}
+
+bool EncodedRecorder::trimUploadLocked(std::int64_t matchPtsNs) {
+    const auto limit = static_cast<std::size_t>(std::min(cfg_.httpBufferMaxMiB, cfg_.writerQueueMaxMiB))
+                       * 1024U * 1024U;
+    const auto target = matchPtsNs - static_cast<std::int64_t>(cfg_.eventPreSec * GST_SECOND);
+    // Keep every packet up to the live handoff. Shorten pre-roll only at
+    // a keyframe and never start after the frame that justified approval.
+    auto selected = pendingPackets_.end();
+    std::size_t bytes = 0;
+    for (auto it = pendingPackets_.end(); it != pendingPackets_.begin();) {
+        const auto& packet = *--it;
+        if (packet->data.size() > limit - bytes)
+            break;
+        bytes += packet->data.size();
+        if (packet->keyframe && packet->ptsNs <= matchPtsNs) {
+            selected = it;
+            if (packet->ptsNs <= target)
+                break;
+        }
+    }
+    if (selected == pendingPackets_.end())
+        return false;
+    pendingPackets_.erase(pendingPackets_.begin(), selected);
+    return true;
+}
+
+bool EncodedRecorder::approveEvent(std::uint64_t eventId, std::int64_t matchPtsNs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (eventId == 0 || pendingEventId_ != eventId || active_)
+        return false;
+
+    if (pendingPackets_.empty() || (cfg_.recordDestination == "http" && !trimUploadLocked(matchPtsNs))) {
+        LogLine(std::cerr) << "[L3 CAPTURE] event=" << eventId
+                           << " reason=no_fitting_keyframe match_pts_ns=" << matchPtsNs << '\n';
+        clearPendingLocked();
+        return false;
+    }
+    const auto lastPtsNs = pendingPackets_.back()->ptsNs;
+    // Register and open L4 only after approval. The mutex prevents the packet
+    // worker from inserting a gap between the retained and live packets.
+    const bool started = writer_.beginClip(eventId, codec_, pendingPackets_);
+    clearPendingLocked();
+    if (!started)
+        return false;
+
+    active_ = true;
+    activeEventId_ = eventId;
+    lastForwardedPtsNs_ = lastPtsNs;
+    return true;
+}
+
+bool EncodedRecorder::saveRejectedEvent(std::uint64_t eventId, std::int64_t endPtsNs,
+                                        AsyncClipWriter& writer) {
+    std::vector<std::shared_ptr<EncodedPacket>> packets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (eventId == 0 || eventId != pendingEventId_)
+            return false;
+        packets = std::move(pendingPackets_);
+        clearPendingLocked();
+    }
+    packets.erase(std::remove_if(packets.begin(), packets.end(), [endPtsNs](const auto& packet) {
+        return packet->ptsNs >= endPtsNs;
+    }), packets.end());
+    return writer.saveLocalClip(eventId, codec_, std::move(packets));
+}
+
+void EncodedRecorder::discardEvent(std::uint64_t eventId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pendingEventId_ == eventId)
+        clearPendingLocked();
+}
+
+void EncodedRecorder::clearPendingLocked() {
+    pendingPackets_.clear();
+    pendingEventId_ = 0;
+    pendingBytes_ = 0;
+}
+
 void EncodedRecorder::stopEvent(std::uint64_t eventId) {
     if (!enabled())
         return;
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (pendingEventId_ == eventId)
+        clearPendingLocked();
     if (!active_ || eventId != activeEventId_)
         return;
 
@@ -617,6 +768,7 @@ void EncodedRecorder::finish() {
     if (!enabled())
         return;
     std::lock_guard<std::mutex> lock(mutex_);
+    clearPendingLocked();
     if (active_) {
         writer_.endClip(activeEventId_);
         active_ = false;

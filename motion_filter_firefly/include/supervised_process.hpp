@@ -248,9 +248,9 @@ inline int supervise(const std::string& executable, const std::vector<std::strin
         const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         LogLine(log) << "[WATCH] reaped worker_pid=" << pid << " exit=" << code << std::endl;
         if (stop.load())
-            return forced ? 1 : 0;
+            return code == 0 && (forced || fatal) ? 1 : code;
         if (fatal)
-            return 1;
+            return code == 0 ? 1 : code;
         if (WIFEXITED(status) && code != retryExitCode && (code != 0 || !timedOut))
             return code;
         if (seenFrame && seconds(lastFrame - firstFrame) >= options.stableResetSec)

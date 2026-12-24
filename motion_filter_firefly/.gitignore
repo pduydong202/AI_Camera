@@ -7,3 +7,5 @@ output/
 logs/
 evidence/
 *.tar.gz
+models/*.rknn
+models/*.onnx
