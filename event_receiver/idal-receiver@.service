@@ -1,0 +1,19 @@
+[Unit]
+Description=IDAL event receiver (%i)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=%i
+WorkingDirectory=/home/%i/AI_Camera/event_receiver
+EnvironmentFile=/home/%i/.config/ai-camera/receiver.env
+ExecStart=/bin/bash -ec 'export VIDEO_SERVER_TOKEN="$$(cat /home/%i/.config/ai-camera/receiver-main.token)" && exec /home/%i/.venvs/idal-receiver-reid/bin/python -Bu server.py --reid-search'
+Restart=always
+RestartSec=8
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

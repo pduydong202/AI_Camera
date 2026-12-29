@@ -7,7 +7,7 @@ gst_options=$(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 libcurl
 read -r -a gst_flags <<< "$gst_options"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
     -I include -I layer4/include tests/test_recorder.cpp src/recorder.cpp \
-    layer4/src/video_delivery.cpp layer4/src/http_upload.cpp "${gst_flags[@]}" \
+    layer4/src/video_delivery.cpp layer4/src/spool.cpp layer4/src/http_upload.cpp "${gst_flags[@]}" \
     -o "$temporary_dir/test_recorder"
 "$temporary_dir/test_recorder" "$PWD/tests/fixtures/recorder_h264.mp4" "$temporary_dir/output"
 if command -v ffmpeg >/dev/null; then

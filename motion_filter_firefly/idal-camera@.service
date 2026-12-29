@@ -1,0 +1,20 @@
+[Unit]
+Description=IDAL camera supervisors (%i)
+Wants=network-online.target idal-forwarder@%i.service
+After=network-online.target idal-forwarder@%i.service
+RequiresMountsFor=/userdata
+StartLimitIntervalSec=0
+
+[Service]
+User=%i
+WorkingDirectory=/home/%i/AI_Camera/motion_filter_firefly
+ExecStartPre=/usr/bin/mountpoint -q /userdata
+ExecStart=/bin/bash run.sh
+Restart=always
+RestartSec=8
+TimeoutStopSec=120
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

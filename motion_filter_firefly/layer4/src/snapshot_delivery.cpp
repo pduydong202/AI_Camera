@@ -1,5 +1,6 @@
 #include "layer4/snapshot_delivery.hpp"
 #include "http_transport.hpp"
+#include "spool.hpp"
 #include "log_line.hpp"
 
 #include <algorithm>
@@ -144,14 +145,33 @@ void SnapshotDelivery::run() {
         }
         try {
             upload(item);
-        } catch (const std::exception&) {
-            log(item, "failed", "http_client_setup");
+        } catch (const std::exception& e) {
+            log(item, "failed", config_.storeForwardEnabled ? std::string("spool_error=") + e.what() :
+                "http_client_setup");
         }
     }
 }
 
 void SnapshotDelivery::upload(const Pending& item) {
     const auto& image = item.snapshot;
+    SnapshotHeaders metadata{
+        {"X-Snapshot-Class", image.className},
+        {"X-Snapshot-Confidence", decimal(image.confidence)},
+        {"X-Snapshot-Laplacian", decimal(image.laplacianScore)},
+        {"X-Snapshot-Frame-Pts-Ns", std::to_string(image.framePtsNs)},
+        {"X-Snapshot-Bbox", std::to_string(image.x) + "," + std::to_string(image.y) + "," +
+                            std::to_string(image.width) + "," + std::to_string(image.height)}};
+    if (image.reid) {
+        metadata.emplace("X-ReID-Model", image.reid->modelId);
+        metadata.emplace("X-ReID-Embedding", encodeEmbedding(image.reid->values));
+    }
+    if (config_.storeForwardEnabled) {
+        SpoolJob job(config_, item.eventId, true);
+        if (!job.push(image.jpeg.data(), image.jpeg.size())) throw std::runtime_error(job.error());
+        job.publish(metadata);
+        log(item, "queued", "reason=spooled");
+        return;
+    }
     const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     if (!handle) throw std::runtime_error("Cannot create snapshot HTTP client");
     CURL* curl = handle.get();
@@ -166,16 +186,7 @@ void SnapshotDelivery::upload(const Pending& item) {
     addHeader("Content-Type: image/jpeg");
     addHeader("Expect:");
     addHeader("Authorization: Bearer " + config_.token);
-    addHeader("X-Snapshot-Class: " + image.className);
-    addHeader("X-Snapshot-Confidence: " + decimal(image.confidence));
-    addHeader("X-Snapshot-Laplacian: " + decimal(image.laplacianScore));
-    addHeader("X-Snapshot-Frame-Pts-Ns: " + std::to_string(image.framePtsNs));
-    addHeader("X-Snapshot-Bbox: " + std::to_string(image.x) + "," + std::to_string(image.y) + "," +
-              std::to_string(image.width) + "," + std::to_string(image.height));
-    if (image.reid) {
-        addHeader("X-ReID-Model: " + image.reid->modelId);
-        addHeader("X-ReID-Embedding: " + encodeEmbedding(image.reid->values));
-    }
+    for (const auto& [name, value] : metadata) addHeader(name + ": " + value);
 
     configureDirectHttp(curl, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());

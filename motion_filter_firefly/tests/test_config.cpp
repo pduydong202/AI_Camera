@@ -111,6 +111,11 @@ int main(int argc, char** argv) {
         reject(replace(text, "analysis_target_fps", ""));
         reject(replace(text, "analysis_target_fps", ".Nan"));
         reject(replace(text, "governor_enabled", "2"));
+        reject(replace(text, "l4_store_forward_enabled", "2"));
+        reject(replace(text, "l4_spool_root", "\"relative\""));
+        reject(replace(text, "l4_spool_max_mib", "0"));
+        reject(replace(text, "l4_upload_concurrency", "0"));
+        reject(replace(text, "l4_retry_max_sec", "1"));
         reject(replace(text, "governor_soc_limit_c", ".Nan"));
         reject(replace(text, "governor_ram_limit_pct", "100"));
         reject(replace(text, "governor_ram_limit_pct", "-1"));

@@ -115,6 +115,14 @@ struct Config {
     std::string recordServerUrlEnv = "VIDEO_SERVER_URL";
     std::string recordTokenEnv = "VIDEO_SERVER_TOKEN";
     std::string recordDeviceId = "firefly01";
+    int l4StoreForwardEnabled = 0;
+    std::string l4SpoolRoot = "/userdata/idal/l4-spool";
+    int l4SpoolMaxMiB = 8192;
+    int l4SpoolMinFreeMiB = 10240;
+    int l4UploadConcurrency = 2;
+    double l4UploadLimitMbps = 20;
+    int l4RetryInitialSec = 2;
+    int l4RetryMaxSec = 300;
     int recordRingMaxMiB = 32;
     int writerQueueMaxMiB = 32;
     int httpBufferMaxMiB = 8;

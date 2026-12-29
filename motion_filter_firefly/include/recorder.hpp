@@ -41,6 +41,7 @@ class AsyncClipWriter {
 
     std::string errorMessage() const;
     std::uint64_t sentEvents() const;
+    std::uint64_t queuedEvents() const;
     std::uint64_t lostEvents() const;
     std::uint64_t unconfirmedEvents() const;
 

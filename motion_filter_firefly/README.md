@@ -1,5 +1,19 @@
 # Firefly RK3588
 
+## L4 Store-and-Forward
+
+Mặc định cấu hình cũ vẫn gửi HTTP trực tiếp. Khi triển khai hàng đợi, cập nhật bộ nhận trước. Kiểm tra `/health` có `l4_receipt_version=1`. Giữ `record_destination: "http"` và đặt `l4_store_forward_enabled: 1` trong cấu hình máy. Cần Python 3.10+, Linux và phân vùng hỗ trợ flock, posix_fallocate và fsync thư mục.
+
+Tạo trước thư mục `l4_spool_root` trên phân vùng bền vững, chỉ cho tài khoản dịch vụ truy cập (0700). Mỗi camera ghi fMP4 và JPEG kèm metadata/Re-ID thành các mục riêng. Sau khi đồng bộ và đổi tên từ `.part` thành `.ready`, trạng thái camera là `queued`. Thời gian `captured_utc` là lúc Firefly bắt đầu ghi từng phần sau khi duyệt. Mất điện trước khi chốt vẫn có thể làm hỏng mục đang ghi.
+
+Chạy một tiến trình `bash run.sh --forward-only` cho cả máy và `bash run.sh` cho các camera. Trình gửi tự đọc lại mọi phiên cũ. Khi mất ACK, nó hỏi biên nhận video và so SHA-256 trước remux. Ảnh được gửi lại nguyên metadata và JPEG. Chỉ các mục đã xác nhận đúng mới được dọn. Mục xung đột hoặc đang ghi dở quá 60 giây khi writer đã dừng sẽ được cách ly. Không tự xóa mục cách ly.
+
+Các unit mẫu `idal-forwarder@.service` và `idal-camera@.service` dùng tài khoản sau dấu @ và đường dẫn `/home/<user>/AI_Camera/motion_filter_firefly`. Máy phải gắn `/userdata`. Sau khi cấu hình, cài hai unit vào `/etc/systemd/system/`, chạy `sudo systemctl daemon-reload` rồi `sudo systemctl enable --now idal-forwarder@$USER.service idal-camera@$USER.service`. Không chạy thêm launcher thủ công khi dịch vụ hoạt động.
+
+Dùng `journalctl -u idal-forwarder@$USER.service` để xem `status=ready`, retry, tuổi hàng đợi và mức dùng. `delivery_events.csv` lưu kết quả ghi ở camera. Đối soát với log trình gửi bằng camera, session, event và kind. Cảnh báo ở 70% và 90% của mức 8 GiB dùng chung. Chừa 10 GiB trống cho hệ thống. Mục mới có thể không ghi được khi hết hạn mức. Cần theo dõi dung lượng cả máy chủ vì L4 không tự xoá kho sự kiện ở trung tâm.
+
+Mỗi thư mục đệm gắn với URL lần đầu chạy trình gửi. Giữ IP hoặc DNS ổn định. Nếu đổi đích, đối soát hàng tồn với máy cũ và dùng thư mục mới cho đích mới. Khi quay lui, cho phép trình gửi vét hết hàng cũ trước khi tắt chế độ lưu đệm. Chạy `python3 -B tests/test_l4_forwarder.py` và `bash tools/check_l4_spool.sh` để kiểm tra riêng.
+
 Chạy trong `motion_filter_firefly/` trên Linux ARM64. Cần C++17, CMake, Ninja, pkg-config, Python 3.10+, OpenCV, libcurl, GStreamer, MPP và RGA. Lần build đầu cần mạng để tạo plugin MPP riêng.
 
 ## Cấu hình và chạy

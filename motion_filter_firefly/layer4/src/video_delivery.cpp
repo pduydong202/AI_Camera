@@ -1,6 +1,7 @@
 #include "layer4/video_delivery.hpp"
 #include "http_transport.hpp"
 #include "http_upload.hpp"
+#include "spool.hpp"
 #include "log_line.hpp"
 
 #include <gst/app/gstappsink.h>
@@ -13,6 +14,7 @@
 namespace layer4 {
 namespace {
 
+template <class Sink>
 GstFlowReturn uploadSample(GstAppSink* sink, gpointer upload) {
     GstSample* sample = gst_app_sink_pull_sample(sink);
     if (!sample) return GST_FLOW_ERROR;
@@ -20,7 +22,7 @@ GstFlowReturn uploadSample(GstAppSink* sink, gpointer upload) {
     GstMapInfo map{};
     bool accepted = buffer && gst_buffer_map(buffer, &map, GST_MAP_READ);
     if (accepted) {
-        accepted = static_cast<HttpUpload*>(upload)->push(map.data, map.size);
+        accepted = static_cast<Sink*>(upload)->push(map.data, map.size);
         gst_buffer_unmap(buffer, &map);
     }
     gst_sample_unref(sample);
@@ -44,19 +46,40 @@ void VideoDelivery::startUpload(GstElement* pipeline, std::uint64_t eventId) {
     const std::unique_ptr<GstElement, decltype(&gst_object_unref)> sink(
         gst_bin_get_by_name(GST_BIN(pipeline), "upload_sink"), gst_object_unref);
     if (!sink) throw std::runtime_error("L4 upload sink not found");
+    if (config_.storeForwardEnabled) {
+        spool_ = std::make_unique<SpoolJob>(config_, eventId, false);
+        g_signal_connect(sink.get(), "new-sample", G_CALLBACK(uploadSample<SpoolJob>), spool_.get());
+        return;
+    }
     upload_ = std::make_unique<HttpUpload>(url, config_.token, config_.bufferMaxBytes, config_.timeoutSec);
-    g_signal_connect(sink.get(), "new-sample", G_CALLBACK(uploadSample), upload_.get());
+    g_signal_connect(sink.get(), "new-sample", G_CALLBACK(uploadSample<HttpUpload>), upload_.get());
 }
 
-bool VideoDelivery::uploadFailed() const { return upload_->failed(); }
-std::string VideoDelivery::uploadError() const { return upload_->error(); }
+bool VideoDelivery::uploadFailed() const { return spool_ ? spool_->failed() : upload_->failed(); }
+std::string VideoDelivery::uploadError() const { return spool_ ? spool_->error() : upload_->error(); }
 std::size_t VideoDelivery::queuedBytes() const { return upload_ ? upload_->queuedBytes() : 0; }
-void VideoDelivery::cancelUpload() { upload_->cancel(); }
-void VideoDelivery::resetUpload() { upload_.reset(); }
+void VideoDelivery::cancelUpload() { if (upload_) upload_->cancel(); }
+void VideoDelivery::resetUpload() { upload_.reset(); spool_.reset(); }
 
 void VideoDelivery::finishUpload(std::uint64_t eventId, bool complete, bool aborted,
                                  double waitSec, const std::string& muxError,
                                  const char* muxFailureReason) {
+    if (spool_) {
+        try {
+            if (spool_->failed()) throw std::runtime_error(spool_->error());
+            if (!complete || aborted) throw std::runtime_error(muxFailureReason ? muxFailureReason : "muxer_incomplete");
+            const auto bytes = spool_->publish();
+            finishEvent(eventId, Status::Queued, "spooled");
+            LogLine(std::cout) << "[SPOOL] camera=" << config_.cameraId << " session=" << config_.sessionId
+                               << " event=" << eventId << " kind=video bytes=" << bytes << '\n';
+        } catch (const std::exception& e) {
+            LogLine(std::cerr) << "[SPOOL ERROR] camera=" << config_.cameraId << " session=" << config_.sessionId
+                               << " event=" << eventId << " kind=video reason=" << e.what() << '\n';
+            failEvent(eventId, spool_->failed() ? spool_->error() : "spool_failed");
+        }
+        resetUpload();
+        return;
+    }
     if (!complete || aborted) upload_->cancel();
     const auto result = upload_->finish(waitSec);
     if (result == HttpUpload::Completion::Acknowledged && complete && !aborted) {
@@ -101,11 +124,14 @@ bool VideoDelivery::beginCompletion(std::uint64_t eventId) {
 }
 
 void VideoDelivery::logTerminalEvent(std::uint64_t eventId, Status status, const char* reason) {
-    const char* label = status == Status::Ready ? "ready" : status == Status::Failed ? "failed" : "unconfirmed";
+    const char* label = status == Status::Ready ? "ready" : status == Status::Queued ? "queued" :
+                        status == Status::Failed ? "failed" : "unconfirmed";
     LogLine(std::cout) << "[DELIVERY] camera=" << config_.cameraId
                        << " session=" << config_.sessionId << " event=" << eventId
                        << " status=" << label << " reason=" << reason << '\n';
-    if (status == Status::Ready) {
+    if (status == Status::Queued) {
+        ++queuedEvents_;
+    } else if (status == Status::Ready) {
         ++sentEvents_;
         LogLine(std::cout) << "[SEND READY] event=" << eventId << " confirmed_by_server=1\n";
     } else {

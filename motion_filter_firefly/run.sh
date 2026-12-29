@@ -8,6 +8,7 @@ env_file=${MOTION_ENV_FILE:-$project_dir/.env}
 duration=0
 replicas=0
 dry_run=0
+forward_only=0
 evidence=0
 while (($#)); do
     case "$1" in
@@ -19,8 +20,9 @@ while (($#)); do
             fi
             shift 2 ;;
         --dry-run) dry_run=1; shift ;;
+        --forward-only) forward_only=1; shift ;;
         --evidence) evidence=1; shift ;;
-        *) printf 'Usage: bash run.sh [--seconds N] [--replicas N] [--dry-run] [--evidence]\n' >&2; exit 1 ;;
+        *) printf 'Usage: bash run.sh [--seconds N] [--replicas N] [--dry-run] [--evidence] | --forward-only\n' >&2; exit 1 ;;
     esac
 done
 [[ -x $binary && -f $config_file && -f $env_file ]] || { printf 'Run bash build.sh first; check config.yaml and .env.\n' >&2; exit 1; }
@@ -50,6 +52,18 @@ base_output=$("$binary" --output-root "$config_file")
 runtime_settings=$("$binary" --runtime-settings "$config_file")
 declare -A settings=()
 while IFS=$'\t' read -r key value; do settings[$key]=$value; done <<< "$runtime_settings"
+if ((forward_only)); then
+    if ((dry_run || replicas || duration || evidence)) || [[ ${settings[l4_store_forward_enabled]:-0} != 1 ]]; then
+        printf '%s\n' 'Use --forward-only alone with l4_store_forward_enabled: 1.' >&2
+        exit 1
+    fi
+    export VIDEO_SERVER_URL="${env_values[${settings[record_server_url_env]}]:-}"
+    export VIDEO_SERVER_TOKEN="${env_values[${settings[record_token_env]}]:-}"
+    exec python3 -Bu tools/l4_forwarder.py --root "${settings[l4_spool_root]}" \
+        --quota-mib "${settings[l4_spool_max_mib]}" --min-free-mib "${settings[l4_spool_min_free_mib]}" \
+        --concurrency "${settings[l4_upload_concurrency]}" --limit-mbps "${settings[l4_upload_limit_mbps]}" \
+        --retry-initial "${settings[l4_retry_initial_sec]}" --retry-max "${settings[l4_retry_max_sec]}"
+fi
 layer3_model=${settings[layer3_model_path]:-}
 if [[ ${settings[layer3_vehicle_enabled]:-0} == 1 && ! -r $layer3_model ]]; then
     printf 'Layer 3 RKNN model is missing or unreadable. Check layer3_model_path.\n' >&2

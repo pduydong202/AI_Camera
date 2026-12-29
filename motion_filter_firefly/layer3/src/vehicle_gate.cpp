@@ -78,7 +78,8 @@ VehicleGate::VehicleGate(const Config& cfg, EncodedRecorder& recorder, int coreI
             snapshotDelivery_ = std::make_unique<layer4::SnapshotDelivery>(layer4::VideoDeliveryConfig{
                 cfg.recordServerUrl, cfg.recordToken, cfg.recordDeviceId, camera_, session_,
                 static_cast<std::size_t>(cfg.httpBufferMaxMiB) * 1024U * 1024U, cfg.httpTimeoutSec,
-                cfg.httpFragmentMs});
+                cfg.httpFragmentMs, cfg.l4StoreForwardEnabled != 0, cfg.l4SpoolRoot,
+                cfg.l4SpoolMaxMiB, cfg.l4SpoolMinFreeMiB});
         } catch (const std::exception& e) {
             LogLine(std::cerr) << "[L3 SNAPSHOT ERROR] camera=" << camera_ << " session=" << session_
                               << " stage=start message=" << e.what() << '\n';

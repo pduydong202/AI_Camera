@@ -14,7 +14,7 @@ LOG = re.compile(rf"({CAMERA.pattern})\.log(?:\.[123])?")
 EVENT = re.compile(r"[1-9][0-9]{0,19}")
 DELIVERY = re.compile(
     r"\[DELIVERY\] camera=([A-Za-z0-9_-]+) session=([A-Za-z0-9._-]+) "
-    r"event=([1-9][0-9]{0,19}) status=(pending|ready|failed|unconfirmed) "
+    r"event=([1-9][0-9]{0,19}) status=(pending|queued|ready|failed|unconfirmed) "
     r"reason=([A-Za-z0-9_][A-Za-z0-9_.-]*)(?:[ \t]+[^\n]*)?\r?\n"
 )
 LEGACY = ("[SEND START] ", "[SEND READY] ", "[SEND FAILED] ")
@@ -55,7 +55,7 @@ def summarize_camera(log_dir, camera):
 
 
 def stats_text(counts):
-    keys = ("events", "ready", "failed", "unconfirmed", "records", "malformed_records",
+    keys = ("events", "ready", "failed", "unconfirmed", "queued", "records", "malformed_records",
             "legacy_style_records", "table_only")
     return " ".join(f"{key}={counts[key]}" for key in keys)
 

@@ -54,7 +54,8 @@ AsyncClipWriter::AsyncClipWriter(const Config& cfg)
         delivery_ = std::make_unique<layer4::VideoDelivery>(layer4::VideoDeliveryConfig{
             cfg_.recordServerUrl, cfg_.recordToken, cfg_.recordDeviceId, cfg_.recordCameraId,
             cfg_.recordSessionId, static_cast<std::size_t>(cfg_.httpBufferMaxMiB) * 1024U * 1024U,
-            cfg_.httpTimeoutSec, cfg_.httpFragmentMs});
+            cfg_.httpTimeoutSec, cfg_.httpFragmentMs, cfg_.l4StoreForwardEnabled != 0, cfg_.l4SpoolRoot,
+            cfg_.l4SpoolMaxMiB, cfg_.l4SpoolMinFreeMiB});
     }
 }
 
@@ -144,6 +145,7 @@ void AsyncClipWriter::failDelivery(std::uint64_t eventId, const char* reason) {
 }
 
 std::uint64_t AsyncClipWriter::sentEvents() const { return delivery_ ? delivery_->sentEvents() : 0; }
+std::uint64_t AsyncClipWriter::queuedEvents() const { return delivery_ ? delivery_->queuedEvents() : 0; }
 std::uint64_t AsyncClipWriter::lostEvents() const { return delivery_ ? delivery_->lostEvents() : 0; }
 std::uint64_t AsyncClipWriter::unconfirmedEvents() const { return delivery_ ? delivery_->unconfirmedEvents() : 0; }
 
@@ -206,7 +208,8 @@ void AsyncClipWriter::run() {
             case MessageType::SaveLocal:
                 if (http && shutdownDeadlineNs_ != 0 &&
                     writerNowNs() + static_cast<std::int64_t>(
-                        (cfg_.writerEosTimeoutSec + cfg_.httpTimeoutSec + 1) * 1e9) >= shutdownDeadlineNs_) {
+                        (cfg_.writerEosTimeoutSec + (cfg_.l4StoreForwardEnabled ? 0 : cfg_.httpTimeoutSec) + 1) *
+                        1e9) >= shutdownDeadlineNs_) {
                     delivery_->dropEvent(m.eventId, "shutdown_deadline");
                     break;
                 }
@@ -329,6 +332,15 @@ bool AsyncClipWriter::openSession(const Message& msg) {
     if (http) {
         try {
             delivery_->startUpload(pipeline, msg.eventId);
+        } catch (const std::exception& e) {
+            gst_object_unref(bus);
+            gst_object_unref(srcElement);
+            gst_object_unref(pipeline);
+            if (!cfg_.l4StoreForwardEnabled) throw;
+            LogLine(std::cerr) << "[SPOOL ERROR] camera=" << cfg_.recordCameraId
+                               << " session=" << cfg_.recordSessionId << " event=" << msg.eventId
+                               << " stage=open reason=" << e.what() << '\n';
+            return false;
         } catch (...) {
             gst_object_unref(bus);
             gst_object_unref(srcElement);
@@ -447,7 +459,7 @@ void AsyncClipWriter::closeSession() {
     double eosWait = cfg_.writerEosTimeoutSec;
     if (http && shutdownDeadlineNs_ != 0)
         eosWait = std::max(0.0, std::min(eosWait,
-            (shutdownDeadlineNs_ - writerNowNs()) / 1e9 - cfg_.httpTimeoutSec));
+            (shutdownDeadlineNs_ - writerNowNs()) / 1e9 - (cfg_.l4StoreForwardEnabled ? 0 : cfg_.httpTimeoutSec)));
     GstMessage* msg = gst_bus_timed_pop_filtered(
         static_cast<GstBus*>(bus_),
         httpSessionFailed_ ? 0 : static_cast<GstClockTime>(eosWait * GST_SECOND),
