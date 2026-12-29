@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import threading
@@ -26,6 +27,8 @@ EVENT_KEY_PATTERN = (r"([A-Za-z0-9_-]{1,100})/([A-Za-z0-9_-]{1,100})/"
                      r"([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/([1-9][0-9]{0,19})")
 EVENT_KEY = re.compile(EVENT_KEY_PATTERN)
 EVENT_PATH = re.compile(r"/v1/events/" + EVENT_KEY_PATTERN + r"\.(mp4|jpg)")
+RECEIPT_PATH = re.compile(r"/v1/events/" + EVENT_KEY_PATTERN + r"\.mp4/receipt")
+MAX_EVENT_METADATA_BYTES = 1024 * 1024
 MAX_SNAPSHOT_BYTES = 64 * 1024
 MAX_SNAPSHOT_PIXELS = 16 * 1024**2
 MAX_SEARCH_REQUEST_BYTES = 2048
@@ -59,6 +62,57 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def sync_directory(path):
+    """Persist directory entries on the Linux receiver, including renames."""
+    if os.name == "nt":  # The Windows test host cannot open directories with os.open.
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_publication(directory, root):
+    # Include newly created session, camera and device directories. Repeat on
+    # retry in case a prior attempt failed after rename but before the ACK.
+    for _ in range(len(directory.relative_to(root).parts) + 1):
+        sync_directory(directory)
+        directory = directory.parent
+
+
+def video_receipt(root, key):
+    final = root.joinpath(*key)
+    try:
+        directory = final.lstat()
+    except FileNotFoundError:
+        return 404, {"error": "event_missing"}
+    metadata, video = final / "event.json", final / "clip.mp4"
+    try:
+        if not stat.S_ISDIR(directory.st_mode):
+            raise ValueError
+        meta, clip = metadata.lstat(), video.lstat()
+        if (not stat.S_ISREG(meta.st_mode) or not stat.S_ISREG(clip.st_mode)
+                or not 0 < meta.st_size <= MAX_EVENT_METADATA_BYTES):
+            raise ValueError
+        record = json.loads(metadata.read_bytes())
+        if (not isinstance(record, dict) or record["status"] != "ready"
+                or tuple(record[field] for field in IDENTITY_FIELDS) != key
+                or type(record["upload_bytes"]) is not int or record["upload_bytes"] <= 0
+                or not re.fullmatch(r"[a-f0-9]{64}", record["upload_sha256"])
+                or type(record["bytes"]) is not int or record["bytes"] != clip.st_size
+                or not clip.st_size or record["sha256"] != file_sha256(video)):
+            raise ValueError
+        sync_publication(final, root)
+    except (FileNotFoundError, NotADirectoryError, ValueError, KeyError, TypeError, RecursionError):
+        # A damaged publication must not look like either a valid ACK or a
+        # missing key that can be safely resent.
+        return 409, {"error": "event_corrupt"}
+    # Remux may change the file on disk. Report the original uploaded body.
+    return 200, {"version": 1, "status": "ready", **dict(zip(IDENTITY_FIELDS, key)),
+                 "upload_bytes": record["upload_bytes"], "upload_sha256": record["upload_sha256"]}
+
+
 def validate_snapshot(jpeg):
     if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
         raise Rejected(422, "incomplete JPEG")
@@ -72,6 +126,8 @@ def validate_snapshot(jpeg):
         width, height = frames[0]["width"], frames[0]["height"]
         if min(width, height) <= 0 or width * height > MAX_SNAPSHOT_PIXELS:
             raise ValueError("invalid JPEG dimensions")
+    except subprocess.TimeoutExpired as exc:
+        raise Rejected(503, "JPEG validation timeout", media_failure(exc)) from exc
     except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         raise Rejected(422, "JPEG validation failed", media_failure(exc)) from exc
 
@@ -87,11 +143,15 @@ def store_snapshot(root, key, jpeg, metadata):
                 existing = json.loads(stream.read(MAX_SNAPSHOT_METADATA_BYTES + 1))
             with (final / "snapshot.jpg").open("rb") as stream:
                 previous_jpeg = stream.read(MAX_SNAPSHOT_BYTES + 1)
-            if all(existing.get(field) == value for field, value in metadata.items()) and previous_jpeg == jpeg:
-                return False
-        except (OSError, ValueError, AttributeError):
-            pass
-        raise Rejected(409, "snapshot already exists with different data")
+            if (not all(existing.get(field) == value for field, value in metadata.items())
+                    or existing.get("captured_utc") != metadata.get("captured_utc")
+                    or existing.get("reid") != metadata.get("reid")
+                    or previous_jpeg != jpeg):
+                raise ValueError
+        except (FileNotFoundError, ValueError, AttributeError):
+            raise Rejected(409, "snapshot already exists with different data")
+        sync_publication(final, root)
+        return False
 
     if final.exists():
         return identical_retry()
@@ -109,6 +169,7 @@ def store_snapshot(root, key, jpeg, metadata):
             json.dump(record, stream, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
+        sync_directory(staging)
         try:
             # Both files become visible together. A concurrent PUT cannot replace a
             # published, nonempty directory, and can still get an idempotent ACK.
@@ -117,6 +178,7 @@ def store_snapshot(root, key, jpeg, metadata):
             if not final.exists():
                 raise
             return identical_retry()
+        sync_publication(parent, root)
         return True
     finally:
         if staging.exists():
@@ -184,6 +246,8 @@ def inspect_mp4(path, strict_timing=False):
             info["timing"] = {"packets": len(packets), "unique_pts": True, "strict_dts": True,
                               "max_pts_gap_sec": max((b-a for a, b in zip(times, times[1:])), default=0)}
         return info
+    except subprocess.TimeoutExpired as exc:
+        raise Rejected(503, "video metadata validation timeout", media_failure(exc)) from exc
     except (subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
         raise Rejected(422, "video metadata validation failed", media_failure(exc)) from exc
 
@@ -215,7 +279,9 @@ def finalize_mp4(path):
         return result
     except FragmentError as exc:
         raise Rejected(422, "fragment default metadata invalid", str(exc)) from exc
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Rejected(503, "fragmented MP4 remux unavailable", media_failure(exc)) from exc
+    except subprocess.SubprocessError as exc:
         raise Rejected(422, "fragmented MP4 remux failed", media_failure(exc)) from exc
 
 
@@ -322,14 +388,35 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if self.command == "GET":
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
-        self.reply(200 if self.path == "/health" else 404,
-                   {"status": "ok"} if self.path == "/health" else {"error": "not found"})
+        if self.path == "/health":
+            self.reply(200, {"status": "ok", "l4_receipt_version": 1})
+            return
+        match = RECEIPT_PATH.fullmatch(self.path)
+        if not match:
+            self.reply(404, {"error": "not found"})
+            return
+        if not self.authorized():
+            self.reply(401, {"error": "unauthorized"})
+            return
+        key = match.groups()
+        with self.server.active_lock:
+            busy = key in self.server.active
+        if busy:
+            self.reply(202, {"status": "busy"})
+            return
+        try:
+            status, payload = video_receipt(self.server.root, key)
+        except OSError:
+            status, payload = 503, {"error": "storage_unavailable"}
+        self.reply(status, payload)
 
     def do_POST(self):
         if self.path != "/v1/reid/search":
@@ -380,6 +467,20 @@ class Handler(BaseHTTPRequestHandler):
         values = self.headers.get_all("Authorization", [])
         return len(values) == 1 and hmac.compare_digest(
             values[0].encode("utf-8"), ("Bearer " + self.server.token).encode("ascii"))
+
+    def capture_metadata(self):
+        values = self.headers.get_all("X-Captured-Utc", [])
+        if not values:
+            return {}
+        if len(values) != 1 or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)",
+                values[0]):
+            raise Rejected(400, "invalid X-Captured-Utc")
+        try:
+            dt.datetime.fromisoformat(values[0][:19])
+        except ValueError as exc:
+            raise Rejected(400, "invalid X-Captured-Utc") from exc
+        return {"captured_utc": values[0]}
 
     def snapshot_header(self, name):
         values = self.headers.get_all("X-Snapshot-" + name, [])
@@ -442,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.settimeout(remaining)
                 chunk = self.rfile.read1(length - len(body))
                 if not chunk:
-                    raise Rejected(400, f"{subject} upload interrupted")
+                    raise Rejected(408, f"{subject} upload interrupted")
                 body.extend(chunk)
         finally:
             self.connection.settimeout(self.server.timeout)
@@ -452,6 +553,7 @@ class Handler(BaseHTTPRequestHandler):
         if [value.lower() for value in self.headers.get_all("Content-Type", [])] != ["image/jpeg"]:
             raise Rejected(415, "expected image/jpeg")
         metadata = self.read_snapshot_metadata()
+        metadata.update(self.capture_metadata())
         jpeg = self.read_fixed_body(min(MAX_SNAPSHOT_BYTES, self.server.max_bytes), "snapshot")
         count, digest = len(jpeg), hashlib.sha256(jpeg).hexdigest()
         metadata.update(status="ready", device=device, camera=camera, session=session,
@@ -487,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Rejected(408, "event exceeds upload duration limit")
                 data = self.rfile.read(min(count, 65536))
                 if not data:
-                    raise Rejected(400, "upload interrupted")
+                    raise Rejected(408, "upload interrupted")
                 stream.write(data)
                 digest.update(data)
                 total += len(data)
@@ -540,6 +642,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.headers.get("Content-Type", "").lower() != "video/mp4":
                 raise Rejected(415, "expected video/mp4")
+            capture = self.capture_metadata()
             key = (device, camera, session, event)
             print(f"[UPLOAD START] camera={camera} session={session} event={event} client={self.client_address[0]}:{self.client_address[1]}", flush=True)
             parent = self.server.root / device / camera / session
@@ -569,7 +672,7 @@ class Handler(BaseHTTPRequestHandler):
             # flushes the finalized file.
             with video.open("r+b") as stream:
                 os.fsync(stream.fileno())
-            metadata = {"status": "ready", "device": device, "camera": camera,
+            metadata = {**capture, "status": "ready", "device": device, "camera": camera,
                         "session": session, "event": event, "upload_bytes": count,
                         "upload_sha256": digest, "bytes": video.stat().st_size,
                         "sha256": file_sha256(video),
@@ -579,8 +682,10 @@ class Handler(BaseHTTPRequestHandler):
                 stream.flush()
                 os.fsync(stream.fileno())
             # Publish the clip and its metadata as one directory on the same filesystem.
+            sync_directory(staging)
             staging.rename(final)
             staging = None
+            sync_publication(parent, self.server.root)
             print(f"[READY] device={device} camera={camera} session={session} event={event} bytes={count}", flush=True)
             self.reply(201, {"status": "ready", "bytes": count, "sha256": digest})
         except Rejected as exc:

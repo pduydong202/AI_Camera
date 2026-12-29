@@ -3,6 +3,7 @@ pkg_check_modules(LAYER4_CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(LAYER4_GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0)
 
 add_library(layer4_video_delivery STATIC
+  src/spool.cpp
   src/video_delivery.cpp
   src/http_upload.cpp
   src/snapshot_delivery.cpp)

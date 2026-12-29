@@ -884,6 +884,7 @@ int main(int argc, char** argv) {
             LogLine(std::cout) << "[DELIVERY SUMMARY] camera=" << cfg.recordCameraId
                                << " session=" << cfg.recordSessionId
                                << " ready=" << writer.sentEvents()
+                               << " queued=" << writer.queuedEvents()
                                << " failed=" << writer.lostEvents() - unconfirmed
                                << " unconfirmed=" << unconfirmed << '\n';
         }

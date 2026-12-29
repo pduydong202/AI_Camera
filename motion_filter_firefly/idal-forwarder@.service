@@ -1,0 +1,19 @@
+[Unit]
+Description=IDAL durable event forwarder (%i)
+After=local-fs.target network.target
+RequiresMountsFor=/userdata
+StartLimitIntervalSec=0
+
+[Service]
+User=%i
+WorkingDirectory=/home/%i/AI_Camera/motion_filter_firefly
+ExecStartPre=/usr/bin/mountpoint -q /userdata
+ExecStart=/bin/bash run.sh --forward-only
+Restart=always
+RestartSec=5
+TimeoutStopSec=75
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

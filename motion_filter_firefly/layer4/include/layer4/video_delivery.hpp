@@ -33,9 +33,14 @@ struct VideoDeliveryConfig {
     std::size_t bufferMaxBytes;
     double timeoutSec;
     int fragmentMs;
+    bool storeForwardEnabled = false;
+    std::string spoolRoot{};
+    int spoolMaxMiB = 0;
+    int spoolMinFreeMiB = 0;
 };
 
 class HttpUpload;
+class SpoolJob;
 
 // One instance per camera session. Event accounting is thread-safe. The clip
 // writer thread owns the upload and its GStreamer pipeline lifecycle.
@@ -63,16 +68,19 @@ class VideoDelivery {
     void abortPending();
 
     std::uint64_t sentEvents() const { return sentEvents_.load(); }
+    std::uint64_t queuedEvents() const { return queuedEvents_.load(); }
     std::uint64_t lostEvents() const { return lostEvents_.load(); }
     std::uint64_t unconfirmedEvents() const { return unconfirmedEvents_.load(); }
 
   private:
-    enum class Status { Ready, Failed, Unconfirmed };
+    enum class Status { Ready, Queued, Failed, Unconfirmed };
     void finishEvent(std::uint64_t eventId, Status status, const char* reason);
     void logTerminalEvent(std::uint64_t eventId, Status status, const char* reason);
 
     VideoDeliveryConfig config_;
     std::unique_ptr<HttpUpload> upload_;
+    std::unique_ptr<SpoolJob> spool_;
+    std::atomic<std::uint64_t> queuedEvents_{0};
     std::mutex deliveryMutex_;
     std::set<std::uint64_t> pendingEvents_;
     std::uint64_t lastRegisteredEventId_ = 0, completingEventId_ = 0;

@@ -147,13 +147,21 @@ Config loadConfig(const std::string& path) {
     R("evidence_sample_clip_count", evidenceSampleClipCount);
     R("evidence_sample_max_mib", evidenceSampleMaxMiB);
 #undef R
-    // Older configurations can omit Layer 0 and Layer 3 settings.
+    // Older configurations can omit Layer 0, Layer 3 and Layer 4 settings.
 #define OPTIONAL(k, f)                             \
     do {                                           \
         allowed.insert(k);                         \
         if (!fs[k].empty()) read(fs.root(), k, c.f); \
     } while (false)
     OPTIONAL("governor_enabled", governorEnabled);
+    OPTIONAL("l4_store_forward_enabled", l4StoreForwardEnabled);
+    OPTIONAL("l4_spool_root", l4SpoolRoot);
+    OPTIONAL("l4_spool_max_mib", l4SpoolMaxMiB);
+    OPTIONAL("l4_spool_min_free_mib", l4SpoolMinFreeMiB);
+    OPTIONAL("l4_upload_concurrency", l4UploadConcurrency);
+    OPTIONAL("l4_upload_limit_mbps", l4UploadLimitMbps);
+    OPTIONAL("l4_retry_initial_sec", l4RetryInitialSec);
+    OPTIONAL("l4_retry_max_sec", l4RetryMaxSec);
     OPTIONAL("governor_soc_limit_c", governorSocLimitC);
     OPTIONAL("governor_ram_limit_pct", governorRamLimitPct);
     OPTIONAL("layer3_vehicle_enabled", layer3VehicleEnabled);
@@ -272,6 +280,17 @@ Config loadConfig(const std::string& path) {
     positive("writer_eos_timeout_sec", c.writerEosTimeoutSec);
     if (c.recordDestination != "file" && c.recordDestination != "http")
         throw std::runtime_error("record_destination must be file or http");
+    if (c.l4StoreForwardEnabled && (!c.recordEnabled || c.recordDestination != "http"))
+        throw std::runtime_error("L4 store-and-forward requires HTTP recording");
+    if (c.l4SpoolRoot.size() < 2 || c.l4SpoolRoot.front() != '/' ||
+        c.l4SpoolRoot.find_first_of("\r\n\t") != std::string::npos ||
+        c.l4SpoolRoot.find("/..") != std::string::npos ||
+        c.l4SpoolMaxMiB < 1 || c.l4SpoolMinFreeMiB < 0)
+        throw std::runtime_error("Invalid L4 spool path or storage limits");
+    if (c.l4UploadConcurrency < 1 || c.l4UploadConcurrency > 16 ||
+        !std::isfinite(c.l4UploadLimitMbps) || c.l4UploadLimitMbps < 0.1 || c.l4UploadLimitMbps > 100000 ||
+        c.l4RetryInitialSec < 1 || c.l4RetryMaxSec < c.l4RetryInitialSec || c.l4RetryMaxSec > 86400)
+        throw std::runtime_error("Invalid L4 forwarder limits");
     const std::regex envName("[A-Za-z_][A-Za-z0-9_]*"), identifier("[A-Za-z0-9_-]{1,100}");
     if (!std::regex_match(c.recordServerUrlEnv, envName) ||
         !std::regex_match(c.recordTokenEnv, envName) || c.recordServerUrlEnv == c.recordTokenEnv ||
@@ -306,6 +325,7 @@ Config loadConfig(const std::string& path) {
     F("analysis_allow_upscale", analysisAllowUpscale);
     F("analysis_sampling_enabled", analysisSamplingEnabled);
     F("governor_enabled", governorEnabled);
+    F("l4_store_forward_enabled", l4StoreForwardEnabled);
     F("analysis_sparse_l3_enabled", analysisSparseL3Enabled);
     F("layer3_vehicle_enabled", layer3VehicleEnabled);
     F("layer3_save_rejected", layer3SaveRejected);
@@ -355,6 +375,14 @@ void writeRuntimeSettings(const Config& c, std::ostream& output) {
     S("record_destination", recordDestination);
     S("record_server_url_env", recordServerUrlEnv);
     S("record_token_env", recordTokenEnv);
+    S("l4_store_forward_enabled", l4StoreForwardEnabled);
+    S("l4_spool_root", l4SpoolRoot);
+    S("l4_spool_max_mib", l4SpoolMaxMiB);
+    S("l4_spool_min_free_mib", l4SpoolMinFreeMiB);
+    S("l4_upload_concurrency", l4UploadConcurrency);
+    S("l4_upload_limit_mbps", l4UploadLimitMbps);
+    S("l4_retry_initial_sec", l4RetryInitialSec);
+    S("l4_retry_max_sec", l4RetryMaxSec);
 #undef S
 }
 

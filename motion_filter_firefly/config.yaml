@@ -85,6 +85,15 @@ record_destination: "http"
 record_server_url_env: "VIDEO_SERVER_URL"
 record_token_env: "VIDEO_SERVER_TOKEN"
 record_device_id: "firefly01"
+# L4: 0 = direct HTTP, 1 = durable spool with separate forwarder.
+l4_store_forward_enabled: 0
+l4_spool_root: "/userdata/idal/l4-spool"
+l4_spool_max_mib: 8192
+l4_spool_min_free_mib: 10240
+l4_upload_concurrency: 2
+l4_upload_limit_mbps: 20.0
+l4_retry_initial_sec: 2
+l4_retry_max_sec: 300
 record_ring_max_mib: 32
 writer_queue_max_mib: 32
 http_buffer_max_mib: 8

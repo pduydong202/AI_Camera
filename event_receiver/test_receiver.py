@@ -65,13 +65,85 @@ class ReceiverTests(unittest.TestCase):
     def files(self, pattern):
         return list(Path(self.directory.name).rglob(pattern))
 
+    def receipt(self, path=PATH + "/receipt", token=TOKEN):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request("GET", path, headers={"Authorization": "Bearer " + token})
+            response = connection.getresponse()
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
     def test_health(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port)
         connection.request("GET", "/health")
         response = connection.getresponse()
         self.assertEqual(response.status, 200)
-        response.read()
+        self.assertEqual(json.loads(response.read()), {"status": "ok", "l4_receipt_version": 1})
         connection.close()
+
+    def test_receipt_auth_missing_and_active(self):
+        self.assertEqual(self.receipt(token="wrong")[0], 401)
+        self.assertEqual(self.receipt(), (404, {"error": "event_missing"}))
+        self.assertEqual(self.receipt(SNAPSHOT_PATH + "/receipt"), (404, {"error": "not found"}))
+        self.assertEqual(self.receipt(PATH.replace("firefly01", "..") + "/receipt")[0], 404)
+        key = ("firefly01", "cam01", "20261027T010101.123456Z_pid1", "1")
+        with self.server.active_lock:
+            self.server.active.add(key)
+        self.assertEqual(self.receipt(), (202, {"status": "busy"}))
+
+    def test_receipt_checks_stored_clip_but_reports_original_upload(self):
+        def remux(path):
+            path.write_bytes(b"replacement clip")
+            return {}
+
+        captured = "2026-12-03T12:15:23.123456Z"
+        with mock.patch("server.finalize_mp4", side_effect=remux):
+            self.assertEqual(self.put(self.video, headers={"X-Captured-Utc": captured})[0], 201)
+        record = self.files("event.json")[0]
+        data = json.loads(record.read_bytes())
+        self.assertEqual(data["captured_utc"], captured)
+        self.assertNotEqual(data["sha256"], data["upload_sha256"])
+        self.assertEqual(self.receipt(), (200, {
+            "version": 1, "status": "ready", "device": "firefly01", "camera": "cam01",
+            "session": "20261027T010101.123456Z_pid1", "event": "1",
+            "upload_bytes": len(self.video), "upload_sha256": hashlib.sha256(self.video).hexdigest()}))
+        for overrides in ({"session": "wrong"}, {"upload_bytes": True},
+                          {"upload_sha256": "bad"}, {"status": "pending"}):
+            record.write_text(json.dumps({**data, **overrides}))
+            self.assertEqual(self.receipt(), (409, {"error": "event_corrupt"}))
+        record.write_text(json.dumps(data))
+        video = record.with_name("clip.mp4")
+        video.write_bytes(b"Replacement clip")  # Same size, different bytes.
+        self.assertEqual(self.receipt(), (409, {"error": "event_corrupt"}))
+        video.unlink()
+        self.assertEqual(self.receipt(), (409, {"error": "event_corrupt"}))
+
+    def test_receipt_retries_directory_sync_after_rename(self):
+        def fail_parent(path):
+            if path.name == "20261027T010101.123456Z_pid1":
+                raise OSError("sync failed")
+
+        with mock.patch("server.finalize_mp4", return_value={}), \
+                mock.patch("server.sync_directory", side_effect=fail_parent):
+            self.assertEqual(self.put(self.video)[0], 503)
+            self.assertEqual(len(self.files("clip.mp4")), 1)
+            self.assertEqual(self.receipt(), (503, {"error": "storage_unavailable"}))
+        self.assertEqual(self.receipt()[0], 200)
+
+    def test_receipt_snapshot_retry_requires_sync_and_original_capture_time(self):
+        headers = {"X-Captured-Utc": "2026-12-02T12:13:14+00:00"}
+        with mock.patch("server.validate_snapshot"), \
+                mock.patch("server.sync_publication", side_effect=OSError("sync failed")):
+            self.assertEqual(self.put_snapshot(headers=headers)[0], 503)
+            self.assertEqual(self.put_snapshot(headers=headers)[0], 503)
+        self.assertEqual(self.put_snapshot(headers=headers)[0], 200)
+        self.assertEqual(self.put_snapshot()[0], 409)
+        self.assertEqual(self.put_snapshot(headers={"X-Captured-Utc": "2026-02-30T10:20:30Z"})[0], 400)
+        self.assertEqual(self.put(b"x", headers={"X-Captured-Utc": "2026-02-28T10:20:30"})[0], 400)
+        data = json.loads(self.files("snapshot.json")[0].read_bytes())
+        self.assertEqual(data["captured_utc"], headers["X-Captured-Utc"])
 
     def test_chunked_and_fixed_body(self):
         for event, chunked in ((1, True), (2, False)):
