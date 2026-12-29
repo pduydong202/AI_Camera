@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -27,6 +28,9 @@ IMAGE_HEADERS = {"X-Snapshot-Class", "X-Snapshot-Confidence", "X-Snapshot-Laplac
                  "X-Snapshot-Frame-Pts-Ns", "X-Snapshot-Bbox"}
 REID_HEADERS = {"X-ReID-Model", "X-ReID-Embedding"}
 MAX_JSON = 16384
+NETWORK_RETRY_MAX = 5.0
+HEALTH_TIMEOUT = 2.0
+LOG_LOCK = threading.Lock()
 
 
 class Invalid(Exception):
@@ -34,10 +38,22 @@ class Invalid(Exception):
 
 
 class Retry(Exception):
-    def __init__(self, reason, delay=0, offline=False):
+    def __init__(self, reason, delay=0, offline=False, transport=False):
         super().__init__(reason)
         self.delay = delay
         self.offline = offline
+        self.transport = transport
+
+
+def retry_delay(args, attempt, error):
+    cap = min(args.retry_max, NETWORK_RETRY_MAX) if error.transport else args.retry_max
+    wait = min(cap, args.retry_initial * 2**min(max(0, attempt - 1), 24))
+    return max(wait * random.uniform(.85, 1), min(error.delay, 86400))
+
+
+def emit(message):
+    with LOG_LOCK:
+        print(message, flush=True)
 
 
 def sync_dir(folder):
@@ -46,6 +62,16 @@ def sync_dir(folder):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def transition(path, suffix):
+    # A concurrent C++ quota scan must see the item under one of its names.
+    target = path.with_suffix(suffix)
+    with open(path.parent / ".quota.lock", "a", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path.rename(target)
+    sync_dir(path.parent)
+    return target
 
 
 def bind_destination(root, url):
@@ -79,14 +105,26 @@ def load(path):
     return obj
 
 
-def save_retry(folder, attempt, due):
+def save_retry(folder, attempt, due, category="probe"):
     temp = folder / "retry.tmp"
     with open(temp, "w", encoding="ascii", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as out:
-        json.dump({"attempt": attempt, "due": due}, out)
+        json.dump({"attempt": attempt, "due": due, "category": category}, out)
         out.flush()
         os.fsync(out.fileno())
     temp.replace(folder / "retry.json")
     sync_dir(folder)
+
+
+def checkpoint(folder, attempt, due, category):
+    try:
+        save_retry(folder, attempt, due, category)
+        return True
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        # A full volume still has to drain. Keep retry timing in memory. If the
+        # process dies, the receiver's immutable key still protects replay.
+        return False
 
 
 def check_manifest(folder):
@@ -116,8 +154,7 @@ def check_manifest(folder):
 def log(item, status, reason, extra=""):
     fields = " ".join(f"{k}={item.get(k, '-')}" for k in
                       ("camera", "session", "event", "kind", "object_id", "bytes"))
-    print(f"[L4] {fields} status={status} reason={reason} device={item.get('device', '-')} {extra}",
-          flush=True)
+    emit(f"[L4] {fields} status={status} reason={reason} device={item.get('device', '-')} {extra}")
 
 
 def retry_after(value):
@@ -143,6 +180,30 @@ class Destination:
         self.rate = args.limit_mbps * 1_000_000 / 8
         self.next_send = 0
         self.lock = threading.Lock()
+
+    def health(self):
+        """Probe the destination once, without reading or resending any media."""
+        cls = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
+        conn = cls(self.url.hostname, self.url.port, timeout=min(HEALTH_TIMEOUT, self.timeout))
+        try:
+            conn.request("GET", self.url.path.rstrip("/") + "/health",
+                         headers={"Connection": "close", "Authorization": "Bearer " + self.token})
+            response = conn.getresponse()
+            code = response.status
+            delay = retry_after(response.getheader("Retry-After"))
+            if code != 200:
+                raise Retry(f"http_{code}", max(60, delay) if code in (401, 403) else delay, offline=True)
+            raw = response.read(MAX_JSON + 1)
+        except (OSError, http.client.HTTPException) as exc:
+            raise Retry("transport_" + type(exc).__name__, transport=True) from None
+        finally:
+            conn.close()
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise Retry("invalid_health", offline=True) from None
+        if len(raw) > MAX_JSON or not isinstance(data, dict) or data.get("status") != "ok":
+            raise Retry("invalid_health", offline=True)
 
     def chunks(self, src):
         # Reserve transmission time on one clock for all concurrent workers.
@@ -182,7 +243,7 @@ class Destination:
             delay = retry_after(response.getheader("Retry-After"))
             raw = response.read(MAX_JSON + 1)
         except (OSError, http.client.HTTPException) as exc:
-            raise Retry("transport_" + type(exc).__name__, offline=True) from None
+            raise Retry("transport_" + type(exc).__name__, transport=True) from None
         finally:
             conn.close()
         if code in (401, 403):
@@ -241,6 +302,7 @@ class Job:
     attempt: int = 0
     due: float = 0
     probe: bool = False
+    category: str = ""
 
     @classmethod
     def discover(cls, path, now, retry_max):
@@ -251,7 +313,14 @@ class Job:
                 job.probe = True
                 state = load(path / "retry.json")
                 job.attempt = min(1000, max(0, int(state["attempt"])))
-                job.due = min(now + retry_max, float(state["due"]))
+                # Old builds stored only attempt/due. Their remaining long
+                # delay cannot be distinguished from an offline transport.
+                due = float(state["due"])
+                job.category = state.get("category", "network" if due > now else "probe")
+                if job.category == "network":
+                    job.due = min(now + min(NETWORK_RETRY_MAX, retry_max), due)
+                else:
+                    job.due = min(now + 86400, due)
             return job
         except (Invalid, KeyError, TypeError, ValueError, OverflowError, FileNotFoundError):
             # Re-validate in worker. Never trust a damaged retry file to imply delivery.
@@ -269,18 +338,19 @@ class Job:
             if sha.hexdigest() != item["sha256"]:
                 raise Invalid("payload_corrupt")
             src.seek(0)
-            if video and self.probe and dest.request(item):
-                return "receipt"
             # Crash after the last request byte but before an ACK must lead to a GET on restart.
-            if video and not self.probe:
-                save_retry(self.path, self.attempt, 0)
+            if video:
+                check_first = self.probe or not checkpoint(self.path, self.attempt, 0, "probe")
                 self.probe = True
+                if check_first and dest.request(item):
+                    return "receipt"
             if not dest.request(item, src):
                 raise Retry("receipt_missing")
             return "confirmed"
 
     def run(self, dest, args):
         item = {}
+        self.category = ""
         try:
             try:
                 item = check_manifest(self.path)
@@ -288,24 +358,21 @@ class Job:
                 raise Invalid("missing_manifest") from None
             reason = self.transfer(dest, item)
         except Invalid as exc:
-            self.path.rename(self.path.with_suffix(".quarantine"))
-            sync_dir(self.path.parent)
+            transition(self.path, ".quarantine")
             log(item, "quarantine", str(exc))
-            return 0
+            return False
         except Retry as exc:
             self.attempt += 1
-            wait_sec = min(args.retry_max, args.retry_initial * 2**min(self.attempt - 1, 24))
-            delay = max(wait_sec * random.uniform(.85, 1), min(exc.delay, 86400))
+            self.category = "network" if exc.transport else "server" if exc.offline else "item"
+            delay = retry_delay(args, self.attempt, exc)
             self.due = time.time() + delay
-            save_retry(self.path, self.attempt, self.due)
-            log(item, "retry", str(exc), f"attempt={self.attempt} next_sec={delay:.2f}")
-            return self.due if exc.offline else 0
-        done = self.path.with_suffix(".acked")
-        self.path.rename(done)
-        sync_dir(self.path.parent)
+            saved = checkpoint(self.path, self.attempt, self.due, self.category)
+            log(item, "retry", str(exc), f"attempt={self.attempt} next_sec={delay:.2f} persisted={int(saved)}")
+            return False
+        done = transition(self.path, ".acked")
         log(item, "ready", reason, f"sha256={item['sha256']}")
         clean(done)
-        return 0
+        return True
 
 
 def stale_partial(folder, now):
@@ -318,8 +385,7 @@ def stale_partial(folder, now):
         except BlockingIOError:
             return
         if now - os.fstat(fd).st_mtime > 60 and os.path.samestat(os.fstat(fd), folder.stat()):
-            folder.rename(folder.with_suffix(".quarantine"))
-            sync_dir(folder.parent)
+            transition(folder, ".quarantine")
             log({}, "quarantine", "orphan_partial")
     finally:
         os.close(fd)
@@ -331,6 +397,10 @@ class Forwarder:
         self.jobs = {}
         self.active = {}
         self.paused_until = 0
+        self.next_probe = None
+        self.network_attempts = 0
+        self.health_errors = 0
+        self.single = False
         self.stop = threading.Event()
         self.last_camera = ""
         self.newest_next = set()
@@ -348,7 +418,15 @@ class Forwarder:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
                     if path.suffix == ".ready" and path not in self.jobs:
-                        self.jobs[path] = Job.discover(path, now, self.args.retry_max)
+                        job = Job.discover(path, now, self.args.retry_max)
+                        self.jobs[path] = job
+                        if job.category == "server":
+                            self.paused_until = max(self.paused_until, job.due)
+                        elif job.category == "network":
+                            if self.args.once:
+                                self.single = True
+                            elif self.next_probe is None:
+                                self.next_probe = 0
                     elif path.suffix == ".part":
                         stale_partial(path, now)
                     elif path.suffix == ".acked" and path.with_suffix(".ready") not in self.jobs:
@@ -366,14 +444,52 @@ class Forwarder:
         self.scan_errors = errors
         self.quarantined = quarantined
 
+    def disconnect(self):
+        if self.next_probe is not None:
+            return
+        self.network_attempts += 1
+        delay = retry_delay(self.args, self.network_attempts, Retry("offline", transport=True))
+        self.next_probe = time.monotonic() + delay
+        emit(f"[L4 NETWORK] status=offline next_probe_sec={delay:.2f}")
+
+    def reconnect(self):
+        if self.active or time.monotonic() < self.next_probe:
+            return False
+        self.next_probe = None
+        try:
+            self.dest.health()
+        except Retry as exc:
+            if exc.transport:
+                self.disconnect()
+            else:
+                # Explicit server backpressure and authentication failures
+                # are not network outages. Respect their full delay.
+                self.health_errors += 1
+                delay = retry_delay(self.args, self.health_errors, exc)
+                self.next_probe = time.monotonic() + delay
+                emit(f"[L4 NETWORK] status=deferred reason={exc} next_probe_sec={delay:.2f}")
+            return False
+        self.health_errors = 0
+        # /health may be reachable while the upload endpoint is still down.
+        # Allow one job until a real receipt or upload succeeds.
+        self.single = True
+        for job in self.jobs.values():
+            if job.category == "network":
+                job.due = 0
+        emit("[L4 NETWORK] status=reachable concurrency=1")
+        return True
+
     def schedule(self, pool, attempted):
         now = time.time()
-        if not self.args.once and now < self.paused_until:
+        if now < self.paused_until:
+            return
+        if self.next_probe is not None and not self.reconnect():
             return
         busy = {task.path for task in self.active.values()}
         due = [job for path, job in self.jobs.items()
                if path not in busy and path not in attempted and job.due <= now]
-        while due and len(self.active) < self.args.concurrency and not self.stop.is_set():
+        limit = 1 if self.single else self.args.concurrency
+        while due and len(self.active) < limit and not self.stop.is_set():
             # Alternate within each camera. A single global toggle can starve
             # old items forever when there is an even number of busy cameras.
             cameras = sorted({j.camera for j in due})
@@ -385,6 +501,24 @@ class Forwarder:
             if self.args.once:
                 attempted.add(job.path)
             self.active[pool.submit(job.run, self.dest, self.args)] = job
+
+    def complete(self, task):
+        job = self.active.pop(task)
+        try:
+            confirmed = task.result()
+            if job.category == "network":
+                self.disconnect()
+            elif job.category == "server":
+                self.paused_until = max(self.paused_until, job.due)
+            elif confirmed and self.single:
+                self.network_attempts = 0
+                self.single = False
+                emit(f"[L4 NETWORK] status=online concurrency={self.args.concurrency}")
+        except OSError as exc:
+            log({}, "retry", f"storage_{exc.errno}")
+            job.due = time.time() + max(2, self.args.retry_initial)
+        if not job.path.exists():
+            self.jobs.pop(job.path)
 
     def run(self):
         attempted = set()
@@ -406,15 +540,7 @@ class Forwarder:
                     continue
                 finished, _ = wait(self.active, timeout=.5, return_when=FIRST_COMPLETED)
                 for task in finished:
-                    job = self.active.pop(task)
-                    try:
-                        pause = task.result()
-                        self.paused_until = max(self.paused_until, pause)
-                    except OSError as exc:
-                        log({}, "retry", f"storage_{exc.errno}")
-                        job.due = time.time() + max(2, self.args.retry_initial)
-                    if not job.path.exists():
-                        self.jobs.pop(job.path)
+                    self.complete(task)
         self.scan()
         self.report()
         return int(self.args.once and bool(self.jobs or self.quarantined or self.scan_errors))
@@ -440,10 +566,10 @@ class Forwarder:
         low_space = free <= getattr(self.args, "min_free_mib", 0) * 1048576
         alert = "critical" if pct >= 90 or low_space else "warning" if (
             pct >= 70 or self.quarantined or self.scan_errors) else "ok"
-        print(f"[L4 SUMMARY] pending={len(self.jobs)} in_flight={len(self.active)} scan_errors={self.scan_errors}"
-              f" quarantine={self.quarantined} pending_bytes={pending_bytes}"
-              f" used_pct={pct:.2f} free_mib={free // 1048576} alert={alert}"
-              f" oldest_sec={max(0, int(time.time() - oldest))}", flush=True)
+        emit(f"[L4 SUMMARY] pending={len(self.jobs)} in_flight={len(self.active)} scan_errors={self.scan_errors}"
+             f" quarantine={self.quarantined} pending_bytes={pending_bytes}"
+             f" used_pct={pct:.2f} free_mib={free // 1048576} alert={alert}"
+             f" oldest_sec={max(0, int(time.time() - oldest))}")
 
 
 def main(argv=None):

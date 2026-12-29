@@ -1,6 +1,8 @@
 """Run on Linux with python3 -B tests/test_l4_forwarder.py."""
 
 from argparse import Namespace
+from concurrent.futures import Future
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -40,14 +42,21 @@ class StubHTTP:
         reply = self.responses.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        code, data = reply
+        code, data, *headers = reply
         response = io.BytesIO(json.dumps(data).encode())
         response.status = code
-        response.getheader = lambda name: None
+        response.getheader = lambda name: headers[0].get(name) if headers else None
         return response
 
     def close(self):
         pass
+
+
+class InlineExecutor:
+    def submit(self, function, *args):
+        future = Future()
+        future.set_result(function(*args))
+        return future
 
 
 class TestForwarder(unittest.TestCase):
@@ -80,6 +89,122 @@ class TestForwarder(unittest.TestCase):
         result = l4.Forwarder(self.args, dest).run()
         self.assertEqual(self.http.responses, [])
         return result
+
+    def daemon(self):
+        # Drive the real scheduler one completion batch at a time with a fixed
+        # wall and monotonic clock. No sleeping or hardware timing assumptions.
+        self.now = 1_000_000
+        for clock in ("time", "monotonic"):
+            stub = patch.object(l4.time, clock, side_effect=lambda: self.now)
+            stub.start()
+            self.addCleanup(stub.stop)
+        jitter = patch.object(l4.random, "uniform", return_value=1.0)
+        jitter.start()
+        self.addCleanup(jitter.stop)
+        self.args.once = False
+        self.args.retry_initial = 2
+        self.args.retry_max = 300
+        self.args.concurrency = 2
+        self.restart()
+
+    def restart(self):
+        dest = l4.Destination("http://localhost:8080", "example-only", self.args)
+        self.worker = l4.Forwarder(self.args, dest)
+        self.worker.scan()
+
+    def tick(self, seconds, *responses):
+        self.now += seconds
+        self.http.responses.extend(responses)
+        self.worker.scan()
+        self.worker.schedule(InlineExecutor(), set())
+        for task in list(self.worker.active):
+            self.worker.complete(task)
+        self.assertEqual(self.http.responses, [])
+
+    def test_long_disconnect_single_probe_then_quickly_release_all(self):
+        self.create("a", snapshot=True)
+        self.create("b", snapshot=True, event="43")
+        self.daemon()
+        self.tick(0, ConnectionRefusedError(), ConnectionRefusedError())
+        self.create("fresh", snapshot=True, event="44")
+        self.tick(1)
+        self.tick(1, TimeoutError())
+        self.tick(4, TimeoutError())
+        for _ in range(50):
+            self.tick(5, ConnectionRefusedError())
+        self.assertEqual([r[1] for r in self.http.requests[2:]], ["/health"] * 52)
+        self.tick(4)
+        self.tick(1, (200, {"status": "ok"}), (201, ACK))
+        self.assertEqual(len(self.worker.jobs), 2)
+        self.tick(0, (201, ACK), (201, ACK))
+        self.assertFalse(self.worker.jobs)
+
+    def test_reachable_health_failing_upload_stays_single_and_backed_off(self):
+        self.create("a", snapshot=True)
+        self.daemon()
+        self.tick(0, ConnectionResetError())
+        self.create("b", snapshot=True, event="43")
+        self.create("c", snapshot=True, event="44")
+        for wait in (2, 4, 5, 5):
+            self.tick(wait - 1)
+            self.tick(1, (200, {"status": "ok"}), ConnectionResetError())
+        self.assertEqual([r[0] for r in self.http.requests], ["PUT"] + ["GET", "PUT"] * 4)
+
+    def test_restart_old_transport_deadline_and_http_backoff(self):
+        self.daemon()
+        old = self.create("legacy")
+        os.utime(old / "manifest.json", (1, 1))
+        (old / "retry.json").write_text(json.dumps({"attempt": 12, "due": self.now + 225}))
+        current = self.create("current", snapshot=True, event="43")
+        l4.save_retry(current, 8, self.now + 5, "network")
+        busy = self.create("busy", snapshot=True, event="44")
+        l4.save_retry(busy, 6, self.now + 180, "item")
+        self.restart()
+        self.tick(0, (200, {"status": "ok"}), (200, RECEIPT))
+        self.tick(0, (201, ACK))
+        self.assertEqual(list(self.worker.jobs), [busy])
+        self.tick(179)
+        self.tick(1, (201, ACK))
+        self.assertFalse(self.worker.jobs)
+
+    def test_retry_after_and_auth_on_probe_are_not_capped(self):
+        self.create(snapshot=True)
+        self.daemon()
+        self.tick(0, ConnectionResetError())
+        self.tick(2, (429, {}, {"Retry-After": "90"}))
+        self.tick(89)
+        self.tick(1, (401, {}))
+        self.tick(59)
+        self.tick(1, (200, {"status": "ok"}), (201, ACK))
+        self.assertFalse(self.worker.jobs)
+
+    def test_persistent_server_pause_survives_restart_and_fresh_data(self):
+        self.create("a", snapshot=True)
+        self.daemon()
+        self.tick(0, (503, {}, {"Retry-After": "400"}))
+        self.create("b", snapshot=True, event="43")
+        self.restart()
+        self.tick(399)
+        self.tick(1, (403, {}), (201, ACK))
+        self.tick(59)
+        self.tick(1, (201, ACK))
+        self.assertFalse(self.worker.jobs)
+
+    def test_storage_full_still_checks_receipt_and_sends_when_missing(self):
+        self.create()
+        with patch.object(l4, "save_retry", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(self.drain((404, {"error": "event_missing"}), (201, ACK)), 0)
+        self.assertEqual([r[0] for r in self.http.requests], ["GET", "PUT"])
+
+    def test_storage_quota_keeps_in_memory_retry_without_duplicate_put(self):
+        self.create()
+        self.daemon()
+        with patch.object(l4, "save_retry", side_effect=OSError(errno.EDQUOT, "quota")):
+            self.tick(0, (404, {"error": "event_missing"}), http.client.RemoteDisconnected())
+            self.tick(1)
+            self.tick(1, (200, {"status": "ok"}), (200, RECEIPT))
+        self.assertEqual([r[0] for r in self.http.requests], ["GET", "PUT", "GET", "GET"])
+        self.assertFalse(self.worker.jobs)
 
     def test_unexpected_file_in_acked_does_not_block_other_jobs(self):
         stale = self.root / "old.acked"
